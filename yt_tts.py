@@ -2,7 +2,7 @@
 # YouTube Live TTS Reader (NVDA / Screen Reader Friendly - wxPython Edition)
 # ==============================================================================
 # วิธีติดตั้งไลบรารีสำหรับรันทดสอบเอง:
-#   pip install wxPython pytchat edge-tts==7.3.1 gTTS pygame certifi pywin32
+#   pip install wxPython pytchat "edge-tts>=7.3.1" gTTS pygame certifi pywin32
 #
 # คำสั่งบีบอัดเป็นไฟล์ .exe เดียวจบ:
 #   pyinstaller --noconsole --onefile --collect-all certifi --name yt_tts yt_tts.py
@@ -39,6 +39,9 @@ os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 DEFAULT_EDGE_VOICE = "th-TH-PremwadeeNeural"
+# Microsoft เปลี่ยนระบบยืนยันตัวตน (Sec-MS-GEC) เมื่อ 2026-10-12
+# edge-tts ต่ำกว่า 7.3.1 จึงใช้งานไม่ได้ (ได้ 403 หรือ "No audio was received")
+EDGE_TTS_MIN_VERSION = (7, 3, 1)
 # Microsoft มักตอบกลับว่างเป็นครั้งคราว (NoAudioReceived) การลองใหม่มักหายได้
 EDGE_RETRIES = 3
 
@@ -127,6 +130,7 @@ class YouTubeTTSFrame(wx.Frame):
 
         self.populate_voices()
         self.refresh_cfg()
+        self.check_edge_tts_version()
 
         # โฟกัสที่ช่องใส่ URL ทันทีเมื่อเปิดโปรแกรม
         self.url_text.SetFocus()
@@ -373,6 +377,17 @@ class YouTubeTTSFrame(wx.Frame):
         else:
             self.voice_choice.SetSelection(0)
 
+    def check_edge_tts_version(self):
+        ver = getattr(edge_tts, "__version__", "ไม่ทราบ")
+        self.log(f"edge-tts เวอร์ชันที่ใช้อยู่: {ver}")
+        nums = tuple(int(x) for x in re.findall(r"\d+", str(ver))[:3])
+        if nums and nums < EDGE_TTS_MIN_VERSION:
+            need = ".".join(map(str, EDGE_TTS_MIN_VERSION))
+            self.log(
+                f"คำเตือน: edge-tts เวอร์ชันนี้เก่าเกินไป Microsoft เปลี่ยนระบบยืนยันตัวตนแล้ว "
+                f"Edge จะใช้ไม่ได้ ให้อัปเดตด้วย: pip install -U \"edge-tts>={need}\""
+            )
+
     def extract_video_id(self, url):
         patterns = [
             r"(?:v=|\/live\/|youtu\.be\/|\/shorts\/)([0-9A-Za-z_-]{11})",
@@ -605,17 +620,20 @@ class YouTubeTTSFrame(wx.Frame):
 
         rate = f"{cfg['speed'] - 100:+d}%"  # 50..200% -> -50%..+100%
 
+        # ลองเสียงที่เลือกก่อน แล้วค่อยลองเสียงไทยตัวอื่น (บางครั้งเซิร์ฟเวอร์ล้มเฉพาะบางเสียง)
         candidates = [voice]
-        if voice != DEFAULT_EDGE_VOICE:
-            candidates.append(DEFAULT_EDGE_VOICE)
+        for fallback_voice in (DEFAULT_EDGE_VOICE, "th-TH-NiwatNeural"):
+            if fallback_voice not in candidates:
+                candidates.append(fallback_voice)
 
         temp_file = self._new_temp_path()
         loop = asyncio.new_event_loop()
         try:
             asyncio.set_event_loop(loop)
-            for v in candidates:
+            for idx, v in enumerate(candidates):
                 saved = False
-                for attempt in range(1, EDGE_RETRIES + 1):
+                retries = EDGE_RETRIES if idx == 0 else 1
+                for attempt in range(1, retries + 1):
                     if not (self.is_running or is_test):
                         return False
                     try:
@@ -624,12 +642,12 @@ class YouTubeTTSFrame(wx.Frame):
                         )
                         saved = True
                         break
-                    except edge_tts.exceptions.NoAudioReceived:
+                    except edge_tts.exceptions.NoAudioReceived as e:
                         self.log(
                             f"Edge TTS ({v}) ไม่ได้รับเสียงจากเซิร์ฟเวอร์ "
-                            f"(ครั้งที่ {attempt}/{EDGE_RETRIES})"
+                            f"(ครั้งที่ {attempt}/{retries}): {e}"
                         )
-                        if attempt < EDGE_RETRIES:
+                        if attempt < retries:
                             time.sleep(0.8 * attempt)
                     except Exception as e:
                         self.log(f"Edge TTS ({v}) ขัดข้อง: {type(e).__name__}: {e}")
@@ -641,10 +659,25 @@ class YouTubeTTSFrame(wx.Frame):
                         self.log(f"กำลังเล่นเสียงทดสอบผ่าน: Edge TTS ({v})")
                     self._play_file(temp_file, is_test)
                     return True
+            if is_test:
+                self._edge_probe(loop, temp_file)
             return False
         finally:
             loop.close()
             self._remove_quietly(temp_file)
+
+    def _edge_probe(self, loop, path):
+        """ทดสอบด้วยเสียงอังกฤษ เพื่อแยกว่าปัญหาอยู่ที่เสียงไทยหรือที่การเชื่อมต่อ"""
+        try:
+            loop.run_until_complete(
+                self._edge_save_audio("test", "en-US-AriaNeural", path)
+            )
+            self.log("ผลตรวจ Edge: เสียงอังกฤษใช้ได้ แปลว่าการเชื่อมต่อปกติ ปัญหาอยู่ที่เสียงไทย")
+        except Exception as e:
+            self.log(
+                f"ผลตรวจ Edge: เสียงอังกฤษก็ล้ม ({type(e).__name__}: {e}) "
+                "แปลว่าปัญหาอยู่ที่การเชื่อมต่อหรือฝั่งบริการ ไม่ใช่เฉพาะเสียงไทย"
+            )
 
     def _speak_gtts(self, text, is_test):
         temp_file = self._new_temp_path()

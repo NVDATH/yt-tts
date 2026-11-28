@@ -32,6 +32,31 @@ jobs:
         run: |
           python -c "from importlib.metadata import version; print('edge-tts', version('edge-tts')); print('pywin32', version('pywin32'))"
 
+      - name: Edge TTS smoke test (diagnostic only)
+        continue-on-error: true
+        shell: python
+        run: |
+          import asyncio
+          import edge_tts
+
+          async def check(voice, text):
+              size = 0
+              try:
+                  async for chunk in edge_tts.Communicate(text, voice).stream():
+                      if chunk["type"] == "audio":
+                          size += len(chunk["data"])
+                  print(f"{voice}: OK ({size} bytes)")
+              except Exception as e:
+                  print(f"{voice}: FAIL {type(e).__name__}: {e}")
+
+          async def main():
+              print("edge-tts version:", edge_tts.__version__)
+              await check("th-TH-PremwadeeNeural", "สวัสดีครับ ทดสอบระบบ")
+              await check("th-TH-NiwatNeural", "สวัสดีครับ ทดสอบระบบ")
+              await check("en-US-AriaNeural", "Hello world")
+
+          asyncio.run(main())
+
       - name: Build .exe with PyInstaller
         run: >
           pyinstaller --noconsole --onefile
