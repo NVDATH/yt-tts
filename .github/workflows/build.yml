@@ -58,12 +58,22 @@ jobs:
           asyncio.run(main())
 
       - name: Build .exe with PyInstaller
-        run: >
-          pyinstaller --noconsole --onefile
-          --collect-all certifi
-          --hidden-import win32com.client
-          --hidden-import pythoncom
-          --name yt_tts yt_tts.py
+        shell: pwsh
+        run: |
+          $pyArgs = @(
+            '--noconsole', '--onefile',
+            '--collect-all', 'certifi',
+            '--hidden-import', 'win32com.client',
+            '--hidden-import', 'pythoncom',
+            '--hidden-import', 'pygame._sdl2.audio',
+            '--name', 'yt_tts'
+          )
+          if (Test-Path 'sounds') {
+            $pyArgs += @('--add-data', 'sounds;sounds')
+          } else {
+            Write-Host 'sounds folder not found - building without alert sounds'
+          }
+          pyinstaller @pyArgs yt_tts.py
 
       - name: Upload yt_tts.exe artifact
         uses: actions/upload-artifact@v4

@@ -38,12 +38,14 @@ except Exception:  # pragma: no cover
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-DEFAULT_EDGE_VOICE = "th-TH-PremwadeeNeural"
+# หมายเหตุ: ช่วงนี้ th-TH-PremwadeeNeural ไม่ส่งเสียงกลับ (NoAudioReceived) ขณะที่ Niwat ใช้ได้
+DEFAULT_EDGE_VOICE = "th-TH-NiwatNeural"
+EDGE_BAD_SECONDS = 600  # เสียงที่ล้มจะถูกพักไว้ก่อน 10 นาที
 # Microsoft เปลี่ยนระบบยืนยันตัวตน (Sec-MS-GEC) เมื่อ 2026-10-12
 # edge-tts ต่ำกว่า 7.3.1 จึงใช้งานไม่ได้ (ได้ 403 หรือ "No audio was received")
 EDGE_TTS_MIN_VERSION = (7, 3, 1)
 # Microsoft มักตอบกลับว่างเป็นครั้งคราว (NoAudioReceived) การลองใหม่มักหายได้
-EDGE_RETRIES = 3
+EDGE_RETRIES = 2
 
 # รหัสภายในของแต่ละ Engine และชื่อที่แสดงในหน้าจอ
 ENGINE_LABELS = {
@@ -52,6 +54,37 @@ ENGINE_LABELS = {
     "sapi": "SAPI5 (เสียงในเครื่อง Windows)",
 }
 SELECTABLE_ENGINES = ["edge", "gtts"] + (["sapi"] if SAPI_AVAILABLE else [])
+
+# เสียงเตือนก่อนอ่านข้อความ: วางไฟล์ในโฟลเดอร์ "sounds" ตั้งชื่อตามนี้ (นามสกุล wav/mp3/ogg/flac)
+ALERT_KEYS = ["membership", "superchat", "supersticker"]
+SOUND_EXTS = (".wav", ".mp3", ".ogg", ".flac")
+
+
+def sound_dirs():
+    """โฟลเดอร์ที่จะหาไฟล์เสียงเตือน: ข้าง .exe ก่อน (แก้ไขได้โดยไม่ต้อง build ใหม่) แล้วค่อยที่ฝังไว้ใน exe"""
+    dirs = []
+    if getattr(sys, "frozen", False):
+        dirs.append(os.path.join(os.path.dirname(sys.executable), "sounds"))
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs.append(os.path.join(meipass, "sounds"))
+    else:
+        dirs.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sounds"))
+    return dirs
+
+
+def find_alert_sound(key):
+    for d in sound_dirs():
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in sorted(names):
+            stem, ext = os.path.splitext(name)
+            if stem.lower() == key and ext.lower() in SOUND_EXTS:
+                return os.path.join(d, name)
+    return None
+
 
 # ตัวกรองรายชื่อเสียง SAPI5 (เสียง "Online (Natural)" จะเก็บเฉพาะรุ่น Multilingual)
 SAPI_FILTERS = [
@@ -100,6 +133,7 @@ CONTENT_TYPES = [
 VOICE_OPTIONS = [
     ("สุ่มเสียงอัตโนมัติ (จากเสียงของ Engine ที่เลือก)", False),
     ("ใช้เสียงสำรองอัตโนมัติหากเสียงหลักขัดข้อง (Edge, gTTS, SAPI5)", True),
+    ("เล่นเสียงเตือนก่อนอ่าน Super Chat / Sticker / สมาชิกใหม่", True),
 ]
 
 
@@ -108,21 +142,28 @@ class YouTubeTTSFrame(wx.Frame):
         super().__init__(
             None,
             title="YouTube Live TTS Reader",
-            size=(560, 735),
+            size=(560, 800),
             style=wx.DEFAULT_FRAME_STYLE & ~(wx.RESIZE_BORDER | wx.MAXIMIZE_BOX),
         )
 
         # ตัวแปรควบคุมระบบ
         self.is_running = False
         self.speech_queue = queue.Queue()
-        self.edge_voices = ["th-TH-PremwadeeNeural", "th-TH-NiwatNeural"]
+        self.edge_voices = ["th-TH-NiwatNeural", "th-TH-PremwadeeNeural"]
+        self.edge_bad = {}  # ชื่อเสียง -> เวลาที่ล้มล่าสุด
         self.sapi_all = []  # รายชื่อดิบที่ SAPI5 รายงาน
         self.sapi_voices = []  # หลังผ่านตัวกรอง
         # ค่าตั้งค่าที่ thread อื่นอ่านได้อย่างปลอดภัย (อัปเดตจาก GUI thread เท่านั้น)
         self.cfg = {}
 
-        # เริ่มระบบเสียง Pygame
-        pygame.mixer.init()
+        # เริ่มระบบเสียง Pygame (ถ้าเปิดไม่ได้ก็ยังใช้ SAPI5 ได้ จะลองเปิดใหม่ตอนเล่นเสียง)
+        self.mixer_device = ""
+        try:
+            pygame.mixer.init()
+        except Exception as e:
+            print(f"เปิดระบบเสียง pygame ไม่สำเร็จ: {e}")
+        self.output_devices = self.list_output_devices()
+        self._sapi_dev_warned = False
 
         self.init_ui()
         self.setup_accelerators()
@@ -131,6 +172,7 @@ class YouTubeTTSFrame(wx.Frame):
         self.populate_voices()
         self.refresh_cfg()
         self.check_edge_tts_version()
+        self.log_alert_sounds()
 
         # โฟกัสที่ช่องใส่ URL ทันทีเมื่อเปิดโปรแกรม
         self.url_text.SetFocus()
@@ -195,13 +237,22 @@ class YouTubeTTSFrame(wx.Frame):
         self.options_list = wx.CheckListBox(
             voice_box,
             choices=[label for label, _ in VOICE_OPTIONS],
-            size=(-1, 54),
+            size=(-1, 72),
             name="ตัวเลือกเสียง",
         )
         for i, (_, default) in enumerate(VOICE_OPTIONS):
             self.options_list.Check(i, default)
         self.options_list.SetSelection(0)
         self.options_list.Bind(wx.EVT_CHECKLISTBOX, self.refresh_cfg)
+
+        device_lbl = wx.StaticText(voice_box, label="อุปกรณ์เสียงออก (&A):")
+        self.device_choice = wx.Choice(
+            voice_box,
+            choices=["ค่าเริ่มต้นของระบบ"] + self.output_devices,
+            name="อุปกรณ์เสียงออก",
+        )
+        self.device_choice.SetSelection(0)
+        self.device_choice.Bind(wx.EVT_CHOICE, self.refresh_cfg)
 
         speed_lbl = wx.StaticText(voice_box, label="ความเร็วในการอ่าน % (&R):")
         self.speed_slider = wx.Slider(
@@ -225,6 +276,8 @@ class YouTubeTTSFrame(wx.Frame):
         grid.Add(self.sapi_filter_choice, 1, wx.EXPAND)
         grid.Add(voice_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.Add(self.voice_choice, 1, wx.EXPAND)
+        grid.Add(device_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+        grid.Add(self.device_choice, 1, wx.EXPAND)
         grid.Add(speed_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
         grid.Add(self.speed_slider, 1, wx.EXPAND)
         grid.Add(volume_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
@@ -330,6 +383,12 @@ class YouTubeTTSFrame(wx.Frame):
             "voice": voice,
             "random": random_on,
             "fallback": self.options_list.IsChecked(1),
+            "alerts": self.options_list.IsChecked(2),
+            "device": (
+                self.device_choice.GetStringSelection()
+                if self.device_choice.GetSelection() > 0
+                else ""
+            ),
             "speed": self.speed_slider.GetValue(),
             "volume": self.volume_slider.GetValue(),
             "types": {
@@ -376,6 +435,28 @@ class YouTubeTTSFrame(wx.Frame):
             self.voice_choice.SetSelection(voices.index(DEFAULT_EDGE_VOICE))
         else:
             self.voice_choice.SetSelection(0)
+
+    def list_output_devices(self):
+        try:
+            from pygame._sdl2 import audio as sdl2_audio
+
+            return list(sdl2_audio.get_audio_device_names(False))
+        except Exception as e:
+            print(f"ดึงรายชื่ออุปกรณ์เสียงไม่สำเร็จ: {e}")
+            return []
+
+    def log_alert_sounds(self):
+        found = []
+        missing = []
+        for key in ALERT_KEYS:
+            (found if find_alert_sound(key) else missing).append(key)
+        if found:
+            self.log("พบไฟล์เสียงเตือน: " + ", ".join(found))
+        if missing:
+            self.log(
+                "ไม่พบไฟล์เสียงเตือน (จะข้ามไป): " + ", ".join(missing)
+                + " — วางไฟล์ในโฟลเดอร์ sounds"
+            )
 
     def check_edge_tts_version(self):
         ver = getattr(edge_tts, "__version__", "ไม่ทราบ")
@@ -467,7 +548,7 @@ class YouTubeTTSFrame(wx.Frame):
     def on_test_voice(self, event):
         sample_text = "สวัสดีครับ ทดสอบระบบอ่านออกเสียงภาษาไทย"
         self.log(f"กำลังทดสอบเสียง: {sample_text}")
-        self.speech_queue.put((sample_text, True))
+        self.speech_queue.put((sample_text, True, None))
 
     def on_start(self, event):
         if self.is_running:
@@ -534,24 +615,28 @@ class YouTubeTTSFrame(wx.Frame):
                     author = self.clean_text_for_tts(c.author.name)
                     msg = self.clean_text_for_tts(c.message)
                     text_to_speak = None
+                    alert_key = None
 
                     if msg_type == "textMessage" and types.get("normal"):
                         if msg:
                             text_to_speak = f"{author} พูดว่า {msg}"
 
                     elif msg_type == "superChat" and types.get("superchat"):
+                        alert_key = "superchat"
                         amount = getattr(c, "amountString", "")
                         text_to_speak = (
                             f"ขอบคุณคุณ {author} สำหรับซุปเปอร์แชท {amount} ครับ {msg}"
                         )
 
                     elif msg_type == "superSticker" and types.get("sticker"):
+                        alert_key = "supersticker"
                         amount = getattr(c, "amountString", "")
                         text_to_speak = (
                             f"ขอบคุณคุณ {author} สำหรับซุปเปอร์สติกเกอร์ {amount} ครับ"
                         )
 
                     elif msg_type == "newSponsor" and types.get("member"):
+                        alert_key = "membership"
                         text_to_speak = (
                             f"ยินดีต้อนรับคุณ {author} สู่การเป็นสมาชิกใหม่ครับ {msg}"
                         )
@@ -560,7 +645,7 @@ class YouTubeTTSFrame(wx.Frame):
                         clean_speech = self.clean_text_for_tts(text_to_speak)
                         if clean_speech:
                             self.log(f"[{msg_type}] {clean_speech}")
-                            self.speech_queue.put((clean_speech, False))
+                            self.speech_queue.put((clean_speech, False, alert_key))
 
                 time.sleep(0.5)
 
@@ -586,7 +671,38 @@ class YouTubeTTSFrame(wx.Frame):
         with open(out_path, "wb") as f:
             f.write(audio_bytes)
 
+    def _ensure_mixer(self):
+        """เปิด mixer ใหม่เมื่อเปลี่ยนอุปกรณ์เสียงออก (เรียกจาก audio thread เท่านั้น)"""
+        dev = self.cfg.get("device", "")
+        if dev == self.mixer_device and pygame.mixer.get_init():
+            return
+        try:
+            pygame.mixer.quit()
+        except Exception:
+            pass
+        try:
+            if dev:
+                pygame.mixer.init(devicename=dev)
+            else:
+                pygame.mixer.init()
+            if dev != self.mixer_device:
+                self.log(f"ใช้อุปกรณ์เสียงออก: {dev or 'ค่าเริ่มต้นของระบบ'}")
+        except Exception as e:
+            self.log(f"เปิดอุปกรณ์เสียง '{dev}' ไม่สำเร็จ ({e}) ใช้ค่าเริ่มต้นแทน")
+            pygame.mixer.init()
+        self.mixer_device = dev
+
+    def _play_alert(self, key, is_test):
+        path = find_alert_sound(key)
+        if not path:
+            return
+        try:
+            self._play_file(path, is_test)
+        except Exception as e:
+            self.log(f"เล่นเสียงเตือน {key} ไม่สำเร็จ: {e}")
+
     def _play_file(self, path, is_test):
+        self._ensure_mixer()
         pygame.mixer.music.load(path)
         pygame.mixer.music.set_volume(max(0.0, min(1.0, self.cfg["volume"] / 100)))
         pygame.mixer.music.play()
@@ -610,10 +726,10 @@ class YouTubeTTSFrame(wx.Frame):
         if not re.search(r"\w", text):
             self.log("ข้ามข้อความที่ไม่มีตัวอักษรให้อ่าน")
             return True
-        voices = self.edge_voices
+        voices = [v for v in self.edge_voices if not self._edge_is_bad(v)]
         if primary and cfg["random"] and voices:
             voice = random.choice(voices)
-        elif cfg["voice"] in voices and cfg["engine"] == "edge":
+        elif cfg["voice"] in self.edge_voices and cfg["engine"] == "edge":
             voice = cfg["voice"]
         else:
             voice = DEFAULT_EDGE_VOICE
@@ -622,9 +738,12 @@ class YouTubeTTSFrame(wx.Frame):
 
         # ลองเสียงที่เลือกก่อน แล้วค่อยลองเสียงไทยตัวอื่น (บางครั้งเซิร์ฟเวอร์ล้มเฉพาะบางเสียง)
         candidates = [voice]
-        for fallback_voice in (DEFAULT_EDGE_VOICE, "th-TH-NiwatNeural"):
+        for fallback_voice in (DEFAULT_EDGE_VOICE, "th-TH-PremwadeeNeural"):
             if fallback_voice not in candidates:
                 candidates.append(fallback_voice)
+        # ข้ามเสียงที่เพิ่งล้มไป (ถ้าล้มหมดทุกตัวก็ลองทั้งหมดอีกรอบ)
+        usable = [v for v in candidates if not self._edge_is_bad(v)]
+        candidates = usable or candidates
 
         temp_file = self._new_temp_path()
         loop = asyncio.new_event_loop()
@@ -632,6 +751,7 @@ class YouTubeTTSFrame(wx.Frame):
             asyncio.set_event_loop(loop)
             for idx, v in enumerate(candidates):
                 saved = False
+                no_audio = False
                 retries = EDGE_RETRIES if idx == 0 else 1
                 for attempt in range(1, retries + 1):
                     if not (self.is_running or is_test):
@@ -643,6 +763,7 @@ class YouTubeTTSFrame(wx.Frame):
                         saved = True
                         break
                     except edge_tts.exceptions.NoAudioReceived as e:
+                        no_audio = True
                         self.log(
                             f"Edge TTS ({v}) ไม่ได้รับเสียงจากเซิร์ฟเวอร์ "
                             f"(ครั้งที่ {attempt}/{retries}): {e}"
@@ -653,6 +774,8 @@ class YouTubeTTSFrame(wx.Frame):
                         self.log(f"Edge TTS ({v}) ขัดข้อง: {type(e).__name__}: {e}")
                         break
                 if not saved:
+                    if no_audio:  # พักเฉพาะกรณีเซิร์ฟเวอร์เงียบ ไม่ใช่เน็ตหลุด
+                        self._edge_mark_bad(v)
                     continue
                 if os.path.exists(temp_file) and os.path.getsize(temp_file) > 0:
                     if is_test:
@@ -665,6 +788,15 @@ class YouTubeTTSFrame(wx.Frame):
         finally:
             loop.close()
             self._remove_quietly(temp_file)
+
+    def _edge_is_bad(self, voice):
+        t = self.edge_bad.get(voice)
+        return t is not None and (time.time() - t) < EDGE_BAD_SECONDS
+
+    def _edge_mark_bad(self, voice):
+        if not self._edge_is_bad(voice):
+            self.log(f"พักเสียง {voice} ชั่วคราว {EDGE_BAD_SECONDS // 60} นาที เพราะเซิร์ฟเวอร์ไม่ตอบ")
+        self.edge_bad[voice] = time.time()
 
     def _edge_probe(self, loop, path):
         """ทดสอบด้วยเสียงอังกฤษ เพื่อแยกว่าปัญหาอยู่ที่เสียงไทยหรือที่การเชื่อมต่อ"""
@@ -710,6 +842,19 @@ class YouTubeTTSFrame(wx.Frame):
                 voice_name = ""  # ใช้เสียงเริ่มต้นของ Windows
 
             sp = win32com.client.Dispatch("SAPI.SpVoice")
+            dev = cfg.get("device", "")
+            if dev:
+                outs = sp.GetAudioOutputs()
+                for i in range(outs.Count):
+                    out = outs.Item(i)
+                    desc = out.GetDescription().lower()
+                    if dev.lower() in desc or desc in dev.lower():
+                        sp.AudioOutput = out
+                        break
+                else:
+                    if not self._sapi_dev_warned:
+                        self._sapi_dev_warned = True
+                        self.log("SAPI5: ไม่พบอุปกรณ์ที่ชื่อตรงกัน ใช้อุปกรณ์เริ่มต้นของระบบแทน")
             speed = cfg["speed"]
             # SAPI Rate: -10..10 (100% = 0) ; Volume: 0..100
             sp.Rate = int(round((speed - 100) / 10)) if speed >= 100 else int(round((speed - 100) / 5))
@@ -773,8 +918,11 @@ class YouTubeTTSFrame(wx.Frame):
         if SAPI_AVAILABLE:
             pythoncom.CoInitialize()
         while True:
-            text, is_test = self.speech_queue.get()
+            text, is_test, alert_key = self.speech_queue.get()
             try:
+                if self.is_running or is_test:
+                    if alert_key and self.cfg.get("alerts"):
+                        self._play_alert(alert_key, is_test)
                 if self.is_running or is_test:
                     self.speak(text, is_test)
             except Exception as e:
