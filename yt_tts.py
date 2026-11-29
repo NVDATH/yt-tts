@@ -16,6 +16,8 @@ import os
 import queue
 import random
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -39,6 +41,12 @@ try:
     SAPI_AVAILABLE = sys.platform == "win32"
 except Exception:  # pragma: no cover
     SAPI_AVAILABLE = False
+
+# macOS: ใช้คำสั่ง `say` ของระบบเป็นเสียงในเครื่อง (แทน SAPI5)
+IS_MAC = sys.platform == "darwin"
+SAY_AVAILABLE = IS_MAC and shutil.which("say") is not None
+
+APP_VERSION = "0.1.0"  # ต้องตรงกับชื่อ tag ตอน release (v0.1.0) และ CHANGELOG.md
 
 # บังคับใช้ SSL Certificate ของ certifi เพื่อป้องกันปัญหา HTTPS/WSS บน Windows Standalone
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -65,8 +73,13 @@ ENGINE_LABELS = {
     "edge": "Edge TTS (ออนไลน์)",
     "gtts": "Google TTS / gTTS (ออนไลน์)",
     "sapi": "SAPI5 (เสียงในเครื่อง Windows)",
+    "say": "เสียงในเครื่อง macOS (say)",
 }
-SELECTABLE_ENGINES = ["edge", "gtts"] + (["sapi"] if SAPI_AVAILABLE else [])
+SELECTABLE_ENGINES = (
+    ["edge", "gtts"]
+    + (["sapi"] if SAPI_AVAILABLE else [])
+    + (["say"] if SAY_AVAILABLE else [])
+)
 GTTS_VOICES = ["ภาษาไทย (th)"]  # gTTS ไม่มีให้เลือกเสียง มีแค่ภาษา
 
 # หมวดข้อความ: (รหัสภายใน, ป้ายที่แสดง, ค่าเริ่มต้น)
@@ -78,11 +91,16 @@ CONTENT_TYPES = [
 ]
 
 # ตัวเลือกเสียง: (ป้ายที่แสดง, ค่าเริ่มต้น)
-OPT_RANDOM, OPT_FALLBACK, OPT_ALERTS = 0, 1, 2
+OPT_RANDOM, OPT_FALLBACK = 0, 1
 VOICE_OPTIONS = [
     ("สุ่มเสียงอัตโนมัติ (จากเสียงของ Engine ที่เลือก)", False),
     ("ใช้เสียงสำรองอัตโนมัติหากเสียงหลักขัดข้อง (Edge, gTTS, SAPI5)", True),
-    ("เล่นเสียงเตือนก่อนอ่าน Super Chat / Sticker / สมาชิกใหม่", True),
+]
+
+ALERT_TEST_LABELS = [
+    ("สมาชิกใหม่ (membership)", "membership", "สมาชิกใหม่", "ยินดีต้อนรับคุณ ผู้ทดสอบ สู่การเป็นสมาชิกใหม่ครับ"),
+    ("Super Chat (superchat)", "superchat", "Super Chat ฿50", "ขอบคุณคุณ ผู้ทดสอบ สำหรับซุปเปอร์แชท 50 บาท ครับ"),
+    ("Super Sticker (supersticker)", "supersticker", "Super Sticker ฿20", "ขอบคุณคุณ ผู้ทดสอบ สำหรับซุปเปอร์สติกเกอร์ ครับ"),
 ]
 
 # เสียงเตือน: วางไฟล์ในโฟลเดอร์ "sounds" ตั้งชื่อตามนี้ (นามสกุล wav/mp3/ogg/flac)
@@ -111,9 +129,48 @@ SAPI_FILTERS = [
 # ------------------------------------------------------------------------------
 # ฟังก์ชันช่วย
 # ------------------------------------------------------------------------------
+def shortcut(key):
+    """ข้อความคีย์ลัดตามระบบ: Windows = Alt+S, macOS = ⇧⌘S"""
+    return f"⇧⌘{key}" if IS_MAC else f"Alt+{key}"
+
+
+def ctrl_shortcut(key):
+    return f"⌘{key}" if IS_MAC else f"Ctrl+{key}"
+
+
+SAY_LINE = re.compile(r"^(.+?)\s+([a-z]{2,3}_[A-Za-z0-9]{2,3})\s+#")
+
+
+def parse_say_voices(text):
+    """แปลงผลลัพธ์ของ `say -v ?` เป็นรายการ (ชื่อเสียง, locale) โดยให้เสียงไทยมาก่อน"""
+    voices = []
+    for line in text.splitlines():
+        m = SAY_LINE.match(line)
+        if m:
+            voices.append((m.group(1).strip(), m.group(2)))
+    voices.sort(key=lambda v: (not v[1].lower().startswith("th"), v[0].lower()))
+    return voices
+
+
+def list_say_voices():
+    try:
+        out = subprocess.run(
+            ["say", "-v", "?"], capture_output=True, text=True, timeout=15
+        ).stdout
+    except Exception:
+        return []
+    return parse_say_voices(out)
+
+
 def sound_dirs():
-    """โฟลเดอร์ที่จะหาไฟล์เสียงเตือน: ข้าง .exe ก่อน (แก้ไขได้โดยไม่ต้อง build ใหม่) แล้วค่อยที่ฝังไว้ใน exe"""
+    """โฟลเดอร์ที่จะหาไฟล์เสียงเตือน เรียงตามลำดับความสำคัญ:
+    1) โฟลเดอร์ sounds ในโฟลเดอร์ข้อมูลผู้ใช้ (แก้ไขได้โดยไม่ต้อง build ใหม่ ใช้ได้ทั้ง Windows/macOS)
+    2) โฟลเดอร์ sounds ข้างไฟล์ .exe  3) โฟลเดอร์ที่ฝังไว้ในตัวโปรแกรม"""
     dirs = []
+    try:
+        dirs.append(os.path.join(wx.StandardPaths.Get().GetUserDataDir(), "sounds"))
+    except Exception:
+        pass
     if getattr(sys, "frozen", False):
         dirs.append(os.path.join(os.path.dirname(sys.executable), "sounds"))
         meipass = getattr(sys, "_MEIPASS", None)
@@ -233,25 +290,24 @@ def make_item(kind, author, message, tag, speech, is_test=False):
 
 
 # ------------------------------------------------------------------------------
-# หน้าต่างแสดงข้อความตัวใหญ่ (ย่อไว้เบื้องหลังแล้วแว่บมาดูได้)
+# แผงแสดงข้อความตัวใหญ่ (อยู่ในหน้าหลัก)
 # ------------------------------------------------------------------------------
-class DisplayFrame(wx.Frame):
-    def __init__(self, owner, settings):
-        super().__init__(None, title="ข้อความที่กำลังอ่าน", size=(900, 680))
+class DisplayPanel(wx.Panel):
+    def __init__(self, parent, owner, settings):
+        super().__init__(parent)
         self.owner = owner
-        self.closing_for_real = False
         self.reading = False
         self.last_done = None
+        self.conn_text = "ยังไม่ได้เริ่ม"
+        self.warning = ""
         self.msg_size = int(settings.get("msg_size", 44))
 
-        panel = wx.Panel(self)
         outer = wx.BoxSizer(wx.VERTICAL)
-
-        self.status = wx.StaticText(panel, label="รอข้อความ...")
-        outer.Add(self.status, 0, wx.EXPAND | wx.ALL, 8)
+        self.status = wx.StaticText(self, label="")
+        outer.Add(self.status, 0, wx.EXPAND | wx.BOTTOM, 6)
 
         # การ์ดสี: ป้ายประเภท / ชื่อผู้ส่ง / ข้อความ
-        self.card = wx.Panel(panel)
+        self.card = wx.Panel(self)
         self.tag = wx.StaticText(self.card, label="")
         self.author = wx.StaticText(self.card, label="", style=wx.ST_ELLIPSIZE_END)
         self.message = wx.TextCtrl(
@@ -264,74 +320,28 @@ class DisplayFrame(wx.Frame):
         card_sizer.Add(self.author, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
         card_sizer.Add(self.message, 1, wx.EXPAND | wx.ALL, 16)
         self.card.SetSizer(card_sizer)
-        outer.Add(self.card, 3, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        outer.Add(self.card, 3, wx.EXPAND)
 
-        hist_lbl = wx.StaticText(panel, label="ประวัติข้อความที่อ่านแล้ว (ล่าสุดอยู่บนสุด) (&H):")
-        self.history = wx.ListBox(panel, name="ประวัติข้อความที่อ่านแล้ว")
-        outer.Add(hist_lbl, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        outer.Add(self.history, 1, wx.EXPAND | wx.ALL, 8)
-
-        row = wx.BoxSizer(wx.HORIZONTAL)
-        self.smaller_btn = wx.Button(panel, label="ตัวอักษรเล็กลง")
-        self.bigger_btn = wx.Button(panel, label="ตัวอักษรใหญ่ขึ้น")
-        self.skip_btn = wx.Button(panel, label="ข้ามข้อความ")
-        self.top_chk = wx.CheckBox(panel, label="อยู่บนสุดเสมอ (&T)")
-        row.Add(self.smaller_btn, 0, wx.RIGHT, 6)
-        row.Add(self.bigger_btn, 0, wx.RIGHT, 6)
-        row.Add(self.skip_btn, 0, wx.RIGHT, 12)
-        row.Add(self.top_chk, 0, wx.ALIGN_CENTER_VERTICAL)
-        outer.Add(row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-        panel.SetSizer(outer)
-
-        self.smaller_btn.Bind(wx.EVT_BUTTON, lambda e: self.change_size(-6))
-        self.bigger_btn.Bind(wx.EVT_BUTTON, lambda e: self.change_size(+6))
-        self.skip_btn.Bind(wx.EVT_BUTTON, lambda e: self.owner.on_skip())
-        self.top_chk.Bind(wx.EVT_CHECKBOX, self.on_topmost)
-        self.Bind(wx.EVT_CLOSE, self.on_close)
+        hist_lbl = wx.StaticText(self, label="ประวัติข้อความที่อ่านแล้ว (ล่าสุดอยู่บนสุด) (&H):")
+        self.history = wx.ListBox(self, name="ประวัติข้อความที่อ่านแล้ว")
+        outer.Add(hist_lbl, 0, wx.TOP, 8)
+        outer.Add(self.history, 1, wx.EXPAND | wx.TOP, 4)
+        self.SetSizer(outer)
 
         self.timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, lambda e: self.refresh_status(), self.timer)
         self.timer.Start(1000)
 
-        self.SetMinSize((520, 420))
-        self.apply_geometry(settings.get("geometry"))
-        if settings.get("topmost"):
-            self.top_chk.SetValue(True)
-            self.ToggleWindowStyle(wx.STAY_ON_TOP)
         self.show_idle()
+        self.refresh_status()
 
-    # --- การจัดตำแหน่งและขนาด ---
-    def apply_geometry(self, geom):
-        try:
-            x, y, w, h = [int(v) for v in geom]
-            if wx.Display.GetFromPoint(wx.Point(x + 20, y + 20)) != wx.NOT_FOUND:
-                self.SetSize(wx.Rect(x, y, max(w, 520), max(h, 420)))
-        except Exception:
-            pass
-
-    def export_settings(self):
-        pos, size = self.GetPosition(), self.GetSize()
-        if self.IsIconized() or self.IsMaximized():
-            geom = None
-        else:
-            geom = [pos.x, pos.y, size.width, size.height]
-        return {
-            "msg_size": self.msg_size,
-            "topmost": self.top_chk.GetValue(),
-            "geometry": geom,
-        }
-
-    def on_topmost(self, event):
-        want = self.top_chk.GetValue()
-        has = bool(self.GetWindowStyleFlag() & wx.STAY_ON_TOP)
-        if want != has:
-            self.ToggleWindowStyle(wx.STAY_ON_TOP)
-        self.owner.save_settings()
+    # --- ขนาดตัวอักษร ---
+    def set_size(self, value):
+        self.msg_size = max(18, min(140, int(value)))
+        self.apply_fonts()
 
     def change_size(self, delta):
-        self.msg_size = max(18, min(140, self.msg_size + delta))
-        self.apply_fonts()
-        self.owner.save_settings()
+        self.set_size(self.msg_size + delta)
 
     def apply_fonts(self):
         self.tag.SetFont(wx.Font(wx.FontInfo(max(12, self.msg_size // 2)).Bold()))
@@ -382,24 +392,28 @@ class DisplayFrame(wx.Frame):
         self.last_done = time.time()
         self.refresh_status()
 
+    def set_conn(self, text):
+        self.conn_text = text
+        self.refresh_status()
+
+    def set_warning(self, text):
+        self.warning = text
+        self.refresh_status()
+
     def refresh_status(self):
-        parts = []
+        parts = [self.conn_text]
         if self.reading:
             parts.append("● กำลังอ่านอยู่")
         elif self.last_done:
             parts.append(f"อ่านเสร็จเมื่อ {format_ago(int(time.time() - self.last_done))} ที่แล้ว")
-        else:
-            parts.append("รอข้อความ...")
         if self.owner.dropped_total:
             parts.append(f"ข้ามไป {self.owner.dropped_total} ข้อความ (อ่านไม่ทัน)")
+        if self.warning:
+            parts.append(self.warning)
         self.status.SetLabel(" · ".join(parts))
 
-    def on_close(self, event):
-        if self.closing_for_real:
-            self.timer.Stop()
-            event.Skip()
-        else:
-            self.Hide()  # ปิดหน้าต่างนี้แล้วเปิดใหม่ได้จากปุ่มในหน้าต่างหลัก
+    def export_settings(self):
+        return {"msg_size": self.msg_size}
 
 
 # ------------------------------------------------------------------------------
@@ -407,12 +421,8 @@ class DisplayFrame(wx.Frame):
 # ------------------------------------------------------------------------------
 class YouTubeTTSFrame(wx.Frame):
     def __init__(self):
-        super().__init__(
-            None,
-            title="YouTube Live TTS Reader",
-            size=(580, 840),
-        )
-        self.SetMinSize((540, 660))
+        super().__init__(None, title=f"YouTube Live TTS Reader {APP_VERSION}", size=(940, 720))
+        self.SetMinSize((620, 480))
 
         # ตัวแปรควบคุมระบบ
         self.is_running = False
@@ -424,9 +434,14 @@ class YouTubeTTSFrame(wx.Frame):
         self.edge_bad = {}  # ชื่อเสียง -> เวลาที่ล้มล่าสุด
         self.sapi_all = []  # รายชื่อดิบที่ SAPI5 รายงาน
         self.sapi_voices = []  # หลังผ่านตัวกรอง
+        self.say_voices = []  # macOS: รายชื่อเสียงของคำสั่ง say (เสียงไทยมาก่อน)
+        self.say_thai = []  # เฉพาะเสียงไทย ใช้เป็นกลุ่มสำหรับสุ่ม
+        self._say_noted = False
         self.pref_voice = {}  # เสียงที่เลือกไว้ของแต่ละเอนจิน
         self.cfg = {}  # ค่าตั้งค่าที่ thread อื่นอ่านได้อย่างปลอดภัย (อัปเดตจาก GUI thread เท่านั้น)
         self._loading = True
+        self._closing = False
+        self._stop_note = None
         self._sapi_dev_warned = False
         self.edge_loop = None
 
@@ -442,7 +457,8 @@ class YouTubeTTSFrame(wx.Frame):
 
         self.init_ui()
         self.setup_accelerators()
-        self.Centre()
+        if not self.apply_geometry(self.settings.get("display", {}).get("geometry")):
+            self.Centre()
 
         self.apply_settings(self.settings)
         self._loading = False
@@ -450,10 +466,6 @@ class YouTubeTTSFrame(wx.Frame):
         self.refresh_cfg()
         self.check_edge_tts_version()
         self.log_alert_sounds()
-
-        # หน้าต่างแสดงข้อความตัวใหญ่
-        self.display = DisplayFrame(self, self.settings.get("display", {}))
-        self.display.Show()
         self.url_text.SetFocus()
 
         threading.Thread(target=self.load_voices_thread, daemon=True).start()
@@ -492,12 +504,26 @@ class YouTubeTTSFrame(wx.Frame):
         if not path:
             return
         try:
+            geom = None
+            if not (self.IsIconized() or self.IsMaximized()):
+                pos, size = self.GetPosition(), self.GetSize()
+                geom = [pos.x, pos.y, size.width, size.height]
+            display = self.display.export_settings()
+            display.update(
+                topmost=self.topmost_chk.GetValue(),
+                flash=self.flash_chk.GetValue(),
+                geometry=geom,
+            )
             data = {
                 "url": self.url_text.GetValue(),
                 "engine": self.current_engine(),
                 "voices": self.pref_voice,
                 "sapi_filter": self.sapi_filter_choice.GetSelection(),
-                "options": [self.options_list.IsChecked(i) for i in range(len(VOICE_OPTIONS))],
+                "options": {
+                    "random": self.options_list.IsChecked(OPT_RANDOM),
+                    "fallback": self.options_list.IsChecked(OPT_FALLBACK),
+                    "alerts": self.alerts_chk.GetValue(),
+                },
                 "types": {
                     key: self.types_list.IsChecked(i)
                     for i, (key, _, _) in enumerate(CONTENT_TYPES)
@@ -509,9 +535,8 @@ class YouTubeTTSFrame(wx.Frame):
                     if self.device_choice.GetSelection() > 0
                     else ""
                 ),
+                "display": display,
             }
-            if getattr(self, "display", None):
-                data["display"] = self.display.export_settings()
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -538,9 +563,20 @@ class YouTubeTTSFrame(wx.Frame):
                 self.pref_voice.update({k: v for k, v in voices.items() if isinstance(v, str)})
 
             opts = st.get("options")
-            if isinstance(opts, list):
-                for i, v in enumerate(opts[: len(VOICE_OPTIONS)]):
-                    self.options_list.Check(i, bool(v))
+            if isinstance(opts, dict):
+                random_on, fallback_on, alerts_on = (
+                    opts.get("random"), opts.get("fallback"), opts.get("alerts"),
+                )
+            elif isinstance(opts, list):  # รูปแบบเก่า: [สุ่ม, สำรอง, เสียงเตือน]
+                random_on, fallback_on, alerts_on = (list(opts) + [None] * 3)[:3]
+            else:
+                random_on = fallback_on = alerts_on = None
+            if random_on is not None:
+                self.options_list.Check(OPT_RANDOM, bool(random_on))
+            if fallback_on is not None:
+                self.options_list.Check(OPT_FALLBACK, bool(fallback_on))
+            if alerts_on is not None:
+                self.alerts_chk.SetValue(bool(alerts_on))
 
             types = st.get("types")
             if isinstance(types, dict):
@@ -558,178 +594,340 @@ class YouTubeTTSFrame(wx.Frame):
             dev = st.get("device")
             if dev and dev in self.output_devices:
                 self.device_choice.SetStringSelection(dev)
+
+            disp = st.get("display")
+            if isinstance(disp, dict):
+                if isinstance(disp.get("msg_size"), int):
+                    self.display.set_size(disp["msg_size"])
+                self.topmost_chk.SetValue(bool(disp.get("topmost", False)))
+                self.apply_topmost(self.topmost_chk.GetValue())
+                self.flash_chk.SetValue(bool(disp.get("flash", True)))
+            self.font_slider.SetValue(self.display.msg_size)
         except Exception as e:
             print(f"นำค่าตั้งค่ามาใช้ไม่สำเร็จ: {e}")
+
+    def apply_geometry(self, geom):
+        try:
+            x, y, w, h = [int(v) for v in geom]
+            if wx.Display.GetFromPoint(wx.Point(x + 20, y + 20)) != wx.NOT_FOUND:
+                self.SetSize(wx.Rect(x, y, max(w, 620), max(h, 480)))
+                return True
+        except Exception:
+            pass
+        return False
+
+    def apply_topmost(self, want):
+        has = bool(self.GetWindowStyleFlag() & wx.STAY_ON_TOP)
+        if bool(want) != has:
+            self.ToggleWindowStyle(wx.STAY_ON_TOP)
 
     # ------------------------------------------------------------------
     # UI
     # ------------------------------------------------------------------
     def init_ui(self):
         panel = wx.Panel(self)
-        main_sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # --- ส่วนที่ 1: ช่องใส่ URL ---
-        url_box = wx.StaticBox(panel, label="การเชื่อมต่อไลฟ์สด")
-        url_sizer = wx.StaticBoxSizer(url_box, wx.VERTICAL)
-
-        url_lbl = wx.StaticText(url_box, label="YouTube Live &URL หรือ Video ID:")
-        self.url_text = wx.TextCtrl(url_box, name="YouTube Live URL หรือ Video ID")
+        # --- แถบบน: URL + เริ่ม/หยุด ---
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        url_lbl = wx.StaticText(panel, label="YouTube Live &URL หรือ Video ID:")
+        self.url_text = wx.TextCtrl(panel, name="YouTube Live URL หรือ Video ID")
         self.url_text.SetHint("วางลิงก์ไลฟ์สดหรือรหัส Video ID 11 หลักที่นี่")
+        self.start_btn = wx.Button(panel, label=f"เริ่มอ่านแชท ({shortcut('S')})")
+        self.stop_btn = wx.Button(panel, label=f"หยุด ({shortcut('X')})")
+        self.stop_btn.Disable()
+        self.start_btn.Bind(wx.EVT_BUTTON, self.on_start)
+        self.stop_btn.Bind(wx.EVT_BUTTON, self.on_stop)
+        top.Add(url_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        top.Add(self.url_text, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        top.Add(self.start_btn, 0, wx.RIGHT, 6)
+        top.Add(self.stop_btn, 0)
+        sizer.Add(top, 0, wx.EXPAND | wx.ALL, 10)
 
-        url_sizer.Add(url_lbl, 0, wx.ALL, 5)
-        url_sizer.Add(self.url_text, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-        main_sizer.Add(url_sizer, 0, wx.EXPAND | wx.ALL, 10)
+        # --- แผงแสดงข้อความ (หน้าหลัก) ---
+        self.display = DisplayPanel(panel, self, self.settings.get("display", {}))
+        sizer.Add(self.display, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
 
-        # --- ส่วนที่ 2: ตั้งค่าเสียง ---
-        voice_box = wx.StaticBox(panel, label="ตั้งค่าเสียงอ่าน (TTS)")
-        voice_sizer = wx.StaticBoxSizer(voice_box, wx.VERTICAL)
+        # --- แถบล่าง ---
+        bottom = wx.BoxSizer(wx.HORIZONTAL)
+        self.skip_btn = wx.Button(panel, label=f"ข้ามข้อความ ({shortcut('K')})")
+        self.smaller_btn = wx.Button(panel, label=f"ตัวอักษรเล็กลง ({ctrl_shortcut('-')})")
+        self.bigger_btn = wx.Button(panel, label=f"ตัวอักษรใหญ่ขึ้น ({ctrl_shortcut('+')})")
+        self.settings_btn = wx.Button(panel, label=f"ตั้งค่า... ({shortcut('G')})")
+        self.skip_btn.Bind(wx.EVT_BUTTON, self.on_skip)
+        self.smaller_btn.Bind(wx.EVT_BUTTON, lambda e: self.on_font_delta(-6))
+        self.bigger_btn.Bind(wx.EVT_BUTTON, lambda e: self.on_font_delta(+6))
+        self.settings_btn.Bind(wx.EVT_BUTTON, self.on_open_settings)
+        bottom.Add(self.skip_btn, 0, wx.RIGHT, 6)
+        bottom.Add(self.smaller_btn, 0, wx.RIGHT, 6)
+        bottom.Add(self.bigger_btn, 0, wx.RIGHT, 6)
+        bottom.AddStretchSpacer(1)
+        bottom.Add(self.settings_btn, 0)
+        sizer.Add(bottom, 0, wx.EXPAND | wx.ALL, 10)
 
-        grid = wx.FlexGridSizer(rows=0, cols=2, vgap=6, hgap=8)
-        grid.AddGrowableCol(1)
+        panel.SetSizer(sizer)
+        self.build_settings_dialog()
 
-        engine_lbl = wx.StaticText(voice_box, label="เอนจินเสียง (&E):")
+    # ------------------------------------------------------------------
+    # หน้าต่างตั้งค่า (wx.Notebook แยกแท็บตามหมวด)
+    # ------------------------------------------------------------------
+    def build_settings_dialog(self):
+        dlg = wx.Dialog(
+            self, title="การตั้งค่า", size=(680, 700),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+        )
+        self.settings_dlg = dlg
+        nb = wx.Notebook(dlg)
+        self.notebook = nb
+
+        def new_page(title):
+            page = wx.Panel(nb)
+            nb.AddPage(page, title)
+            box = wx.BoxSizer(wx.VERTICAL)
+            grid = wx.FlexGridSizer(rows=0, cols=2, vgap=8, hgap=10)
+            grid.AddGrowableCol(1)
+            box.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
+            page.SetSizer(box)
+            return page, grid, box
+
+        def add_row(grid, label, ctrl, top=False):
+            grid.Add(label, 0, wx.ALIGN_TOP | wx.TOP if top else wx.ALIGN_CENTER_VERTICAL, 3 if top else 0)
+            grid.Add(ctrl, 1, wx.EXPAND)
+
+        # ---- แท็บ 1: เสียงอ่าน ----
+        page, grid, _ = new_page("เสียงอ่าน")
         self.engine_choice = wx.Choice(
-            voice_box,
-            choices=[ENGINE_LABELS[e] for e in SELECTABLE_ENGINES],
-            name="เอนจินเสียง",
+            page, choices=[ENGINE_LABELS[e] for e in SELECTABLE_ENGINES], name="เอนจินเสียง"
         )
         self.engine_choice.SetSelection(0)
         self.engine_choice.Bind(wx.EVT_CHOICE, self.on_engine_changed)
+        add_row(grid, wx.StaticText(page, label="เอนจินเสียง (&E):"), self.engine_choice)
 
-        sapi_filter_lbl = wx.StaticText(voice_box, label="ตัวกรองเสียง SAPI5 (&F):")
-        self.sapi_filter_choice = wx.Choice(
-            voice_box, choices=SAPI_FILTERS, name="ตัวกรองเสียง SAPI5"
-        )
+        self.sapi_filter_choice = wx.Choice(page, choices=SAPI_FILTERS, name="ตัวกรองเสียง SAPI5")
         self.sapi_filter_choice.SetSelection(0)
         self.sapi_filter_choice.Bind(wx.EVT_CHOICE, self.on_sapi_filter_changed)
         self.sapi_filter_choice.Enable(SELECTABLE_ENGINES[0] == "sapi")
+        add_row(grid, wx.StaticText(page, label="ตัวกรองเสียง SAPI5 (&F):"), self.sapi_filter_choice)
 
-        voice_lbl = wx.StaticText(voice_box, label="เสียงอ่านหลัก (&V):")
-        self.voice_choice = wx.Choice(voice_box, name="เสียงอ่านหลัก")
+        self.voice_choice = wx.Choice(page, name="เสียงอ่านหลัก")
         self.voice_choice.Bind(wx.EVT_CHOICE, self.on_voice_changed)
+        add_row(grid, wx.StaticText(page, label="เสียงอ่านหลัก (&V):"), self.voice_choice)
 
-        device_lbl = wx.StaticText(voice_box, label="อุปกรณ์เสียงออก (&A):")
-        self.device_choice = wx.Choice(
-            voice_box,
-            choices=["ค่าเริ่มต้นของระบบ"] + self.output_devices,
-            name="อุปกรณ์เสียงออก",
-        )
-        self.device_choice.SetSelection(0)
-        self.device_choice.Bind(wx.EVT_CHOICE, self.refresh_cfg)
-
-        speed_lbl = wx.StaticText(voice_box, label="ความเร็วในการอ่าน % (&R):")
         self.speed_slider = wx.Slider(
-            voice_box, value=100, minValue=50, maxValue=200,
+            page, value=100, minValue=50, maxValue=200,
             style=wx.SL_HORIZONTAL | wx.SL_LABELS, name="ความเร็วในการอ่าน",
         )
         self.speed_slider.SetPageSize(10)
         self.speed_slider.Bind(wx.EVT_SLIDER, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label="ความเร็วในการอ่าน % (&R):"), self.speed_slider)
 
-        volume_lbl = wx.StaticText(voice_box, label="ความดังเสียง % (&D):")
         self.volume_slider = wx.Slider(
-            voice_box, value=100, minValue=0, maxValue=100,
+            page, value=100, minValue=0, maxValue=100,
             style=wx.SL_HORIZONTAL | wx.SL_LABELS, name="ความดังเสียง",
         )
         self.volume_slider.SetPageSize(10)
         self.volume_slider.Bind(wx.EVT_SLIDER, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label="ความดังเสียง % (&D):"), self.volume_slider)
 
-        options_lbl = wx.StaticText(voice_box, label="ตัวเลือกเสียง (&O):")
         self.options_list = wx.CheckListBox(
-            voice_box,
-            choices=[label for label, _ in VOICE_OPTIONS],
-            size=(-1, 72),
-            name="ตัวเลือกเสียง",
+            page, choices=[label for label, _ in VOICE_OPTIONS], size=(-1, 54), name="ตัวเลือกเสียง"
         )
         for i, (_, default) in enumerate(VOICE_OPTIONS):
             self.options_list.Check(i, default)
         self.options_list.SetSelection(0)
         self.options_list.Bind(wx.EVT_CHECKLISTBOX, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label="ตัวเลือกเสียง (&O):"), self.options_list, top=True)
 
-        for lbl, ctrl in (
-            (engine_lbl, self.engine_choice),
-            (sapi_filter_lbl, self.sapi_filter_choice),
-            (voice_lbl, self.voice_choice),
-            (device_lbl, self.device_choice),
-            (speed_lbl, self.speed_slider),
-            (volume_lbl, self.volume_slider),
-        ):
-            grid.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL)
-            grid.Add(ctrl, 1, wx.EXPAND)
-        grid.Add(options_lbl, 0, wx.ALIGN_TOP | wx.TOP, 3)
-        grid.Add(self.options_list, 1, wx.EXPAND)
+        # ---- แท็บ 2: เสียงเตือนและอุปกรณ์ ----
+        page, grid, box = new_page("เสียงเตือนและอุปกรณ์")
+        self.device_choice = wx.Choice(
+            page, choices=["ค่าเริ่มต้นของระบบ"] + self.output_devices, name="อุปกรณ์เสียงออก"
+        )
+        self.device_choice.SetSelection(0)
+        self.device_choice.Bind(wx.EVT_CHOICE, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label="อุปกรณ์เสียงออก (&A):"), self.device_choice)
 
-        voice_sizer.Add(grid, 0, wx.EXPAND | wx.ALL, 8)
-        main_sizer.Add(voice_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.alerts_chk = wx.CheckBox(
+            page, label="เล่นเสียงเตือนก่อนอ่าน Super Chat / Sticker / สมาชิกใหม่ (&W)"
+        )
+        self.alerts_chk.SetValue(True)
+        self.alerts_chk.Bind(wx.EVT_CHECKBOX, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label=""), self.alerts_chk)
 
-        # --- ส่วนที่ 3: เลือกหมวดข้อความที่จะให้อ่าน (custom checkbox) ---
-        filter_box = wx.StaticBox(panel, label="หมวดข้อความที่จะให้อ่านออกเสียง")
-        filter_sizer = wx.StaticBoxSizer(filter_box, wx.VERTICAL)
+        self.alert_status = wx.StaticText(page, label="")
+        box.Add(self.alert_status, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
-        types_lbl = wx.StaticText(filter_box, label="เลือกหมวดที่จะอ่าน (&C):")
+        # ---- แท็บ 3: ข้อความที่จะอ่าน ----
+        page, grid, _ = new_page("ข้อความที่จะอ่าน")
         self.types_list = wx.CheckListBox(
-            filter_box,
-            choices=[label for _, label, _ in CONTENT_TYPES],
-            size=(-1, 90),
-            name="เลือกหมวดที่จะอ่าน",
+            page, choices=[label for _, label, _ in CONTENT_TYPES], size=(-1, 110), name="เลือกหมวดที่จะอ่าน"
         )
         for i, (_, _, default) in enumerate(CONTENT_TYPES):
             self.types_list.Check(i, default)
         self.types_list.SetSelection(0)
         self.types_list.Bind(wx.EVT_CHECKLISTBOX, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label="เลือกหมวดที่จะอ่าน (&C):"), self.types_list, top=True)
 
-        filter_sizer.Add(types_lbl, 0, wx.ALL, 5)
-        filter_sizer.Add(self.types_list, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
-        main_sizer.Add(filter_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-
-        # --- ส่วนที่ 4: ปุ่มควบคุม ---
-        self.start_btn = wx.Button(panel, label="เริ่มอ่านแชท (Alt+S)")
-        self.stop_btn = wx.Button(panel, label="หยุดทำงาน (Alt+X)")
-        self.test_btn = wx.Button(panel, label="ทดสอบเสียง (Alt+T)")
-        self.skip_btn = wx.Button(panel, label="ข้ามข้อความ (Alt+K)")
-        self.show_btn = wx.Button(panel, label="เปิดหน้าต่างแสดงข้อความ (Alt+W)")
-        self.stop_btn.Disable()
-
-        self.start_btn.Bind(wx.EVT_BUTTON, self.on_start)
-        self.stop_btn.Bind(wx.EVT_BUTTON, self.on_stop)
-        self.test_btn.Bind(wx.EVT_BUTTON, self.on_test_voice)
-        self.skip_btn.Bind(wx.EVT_BUTTON, self.on_skip)
-        self.show_btn.Bind(wx.EVT_BUTTON, self.on_show_display)
-
-        row1 = wx.BoxSizer(wx.HORIZONTAL)
-        row1.Add(self.start_btn, 1, wx.EXPAND | wx.RIGHT, 5)
-        row1.Add(self.stop_btn, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 5)
-        row1.Add(self.test_btn, 1, wx.EXPAND | wx.LEFT, 5)
-        row2 = wx.BoxSizer(wx.HORIZONTAL)
-        row2.Add(self.skip_btn, 1, wx.EXPAND | wx.RIGHT, 5)
-        row2.Add(self.show_btn, 2, wx.EXPAND | wx.LEFT, 5)
-        main_sizer.Add(row1, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-        main_sizer.Add(row2, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
-
-        # --- ส่วนที่ 5: กล่องแสดงสถานะ (Log) ---
-        log_lbl = wx.StaticText(panel, label="บันทึกการทำงาน (&L):")
-        self.log_text = wx.TextCtrl(
-            panel,
-            style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2,
-            name="บันทึกการทำงาน",
+        # ---- แท็บ 4: การแสดงผล ----
+        page, grid, _ = new_page("การแสดงผล")
+        self.font_slider = wx.Slider(
+            page, value=44, minValue=18, maxValue=140,
+            style=wx.SL_HORIZONTAL | wx.SL_LABELS, name="ขนาดตัวอักษรข้อความ",
         )
-        main_sizer.Add(log_lbl, 0, wx.LEFT | wx.RIGHT, 10)
-        main_sizer.Add(self.log_text, 1, wx.EXPAND | wx.ALL, 10)
+        self.font_slider.SetPageSize(6)
+        self.font_slider.Bind(wx.EVT_SLIDER, self.on_font_slider)
+        add_row(grid, wx.StaticText(page, label="ขนาดตัวอักษรข้อความ (&N):"), self.font_slider)
 
-        panel.SetSizer(main_sizer)
+        self.topmost_chk = wx.CheckBox(page, label="ให้หน้าต่างโปรแกรมอยู่บนสุดเสมอ (&T)")
+        self.topmost_chk.Bind(wx.EVT_CHECKBOX, self.on_topmost)
+        add_row(grid, wx.StaticText(page, label=""), self.topmost_chk)
+
+        self.flash_chk = wx.CheckBox(
+            page, label="กะพริบแถบงานเมื่อมี Super Chat / สมาชิกใหม่ ขณะหน้าต่างไม่ได้อยู่ด้านหน้า (&I)"
+        )
+        self.flash_chk.SetValue(True)
+        self.flash_chk.Bind(wx.EVT_CHECKBOX, self.refresh_cfg)
+        add_row(grid, wx.StaticText(page, label=""), self.flash_chk)
+
+        # ---- แท็บ 5: วินิจฉัย ----
+        page, grid, box = new_page("วินิจฉัย")
+        self.test_btn = wx.Button(page, label="ทดสอบเสียงอ่านด้วยการตั้งค่าปัจจุบัน")
+        self.test_btn.Bind(wx.EVT_BUTTON, self.on_test_voice)
+        add_row(grid, wx.StaticText(page, label="ทดสอบเสียงอ่าน:"), self.test_btn)
+
+        alert_row = wx.BoxSizer(wx.HORIZONTAL)
+        self.alert_test_choice = wx.Choice(
+            page, choices=[lbl for lbl, _, _, _ in ALERT_TEST_LABELS], name="เลือกเสียงเตือนที่จะทดสอบ"
+        )
+        self.alert_test_choice.SetSelection(1)
+        self.test_alert_btn = wx.Button(page, label="ทดสอบเสียงเตือนและสีการ์ด")
+        self.test_alert_btn.Bind(wx.EVT_BUTTON, self.on_test_alert)
+        alert_row.Add(self.alert_test_choice, 1, wx.RIGHT, 8)
+        alert_row.Add(self.test_alert_btn, 0)
+        add_row(grid, wx.StaticText(page, label="ทดสอบเสียงเตือน (&Y):"), alert_row)
+
+        info = wx.StaticText(page, label=self.diagnostic_info())
+        box.Add(info, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        box.Add(wx.StaticText(page, label="บันทึกการทำงาน (&L):"), 0, wx.LEFT | wx.RIGHT, 12)
+        self.log_text = wx.TextCtrl(
+            page, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2, name="บันทึกการทำงาน"
+        )
+        box.Add(self.log_text, 1, wx.EXPAND | wx.ALL, 12)
+        log_btns = wx.BoxSizer(wx.HORIZONTAL)
+        copy_btn = wx.Button(page, label="คัดลอก log ทั้งหมด")
+        clear_btn = wx.Button(page, label="ล้าง log")
+        copy_btn.Bind(wx.EVT_BUTTON, self.on_copy_log)
+        clear_btn.Bind(wx.EVT_BUTTON, lambda e: self.log_text.Clear())
+        log_btns.Add(copy_btn, 0, wx.RIGHT, 8)
+        log_btns.Add(clear_btn, 0)
+        box.Add(log_btns, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        # ---- ปุ่มปิด ----
+        close_btn = wx.Button(dlg, wx.ID_CANCEL, "ปิด (Esc)")
+        close_btn.Bind(wx.EVT_BUTTON, lambda e: dlg.Hide())
+        dlg_sizer = wx.BoxSizer(wx.VERTICAL)
+        dlg_sizer.Add(nb, 1, wx.EXPAND | wx.ALL, 8)
+        dlg_sizer.Add(close_btn, 0, wx.ALIGN_RIGHT | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        dlg.SetSizer(dlg_sizer)
+        dlg.Bind(wx.EVT_CLOSE, self.on_settings_close)
+        dlg.Bind(wx.EVT_CHAR_HOOK, self.on_settings_key)
+        dlg.CentreOnParent()
+
+    def diagnostic_info(self):
+        ver = getattr(edge_tts, "__version__", "ไม่ทราบ")
+        path = self.settings_path() or "(ไม่พบโฟลเดอร์ข้อมูลผู้ใช้)"
+        local = (
+            "SAPI5: พร้อมใช้งาน" if SAPI_AVAILABLE
+            else "say (macOS): พร้อมใช้งาน" if SAY_AVAILABLE
+            else "เสียงในเครื่อง: ไม่รองรับบนระบบนี้"
+        )
+        return (
+            f"โปรแกรมเวอร์ชัน {APP_VERSION} · edge-tts {ver} · {local}\n"
+            f"ไฟล์ตั้งค่า: {path}"
+        )
+
+    def refresh_alert_status(self):
+        lines = []
+        for key in ALERT_KEYS:
+            path = find_alert_sound(key)
+            lines.append(f"{key}: {'พบ — ' + path if path else 'ไม่พบไฟล์ (จะไม่เล่นเสียงนี้)'}")
+        self.alert_status.SetLabel(
+            "ไฟล์เสียงเตือน (วางในโฟลเดอร์ sounds):\n" + "\n".join(lines)
+        )
+        self.alert_status.GetParent().Layout()
+
+    def on_open_settings(self, event=None):
+        self.refresh_alert_status()
+        self.settings_dlg.Show()
+        self.settings_dlg.Raise()
+        self.notebook.SetFocus()
+
+    def on_settings_close(self, event):
+        if self._closing:
+            event.Skip()
+        else:
+            self.settings_dlg.Hide()
+
+    def on_settings_key(self, event):
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.settings_dlg.Hide()
+        else:
+            event.Skip()
+
+    def on_font_slider(self, event):
+        self.display.set_size(self.font_slider.GetValue())
+        self.save_settings()
+
+    def on_font_delta(self, delta):
+        self.display.change_size(delta)
+        self.font_slider.SetValue(self.display.msg_size)
+        self.save_settings()
+
+    def on_topmost(self, event):
+        self.apply_topmost(self.topmost_chk.GetValue())
+        self.save_settings()
+
+    def on_copy_log(self, event):
+        if wx.TheClipboard.Open():
+            try:
+                wx.TheClipboard.SetData(wx.TextDataObject(self.log_text.GetValue()))
+            finally:
+                wx.TheClipboard.Close()
+            self.log("คัดลอก log ลงคลิปบอร์ดแล้ว")
+
+    def on_test_alert(self, event):
+        idx = self.alert_test_choice.GetSelection()
+        if idx == wx.NOT_FOUND:
+            idx = 1
+        _, key, tag, speech = ALERT_TEST_LABELS[idx]
+        self.log(f"กำลังทดสอบเสียงเตือน: {key}")
+        item = make_item(key, "ผู้ทดสอบ", "ข้อความตัวอย่างสำหรับทดสอบ", tag, speech, is_test=True)
+        self.speech_queue.put(item)
+
+    def set_conn(self, text):
+        wx.CallAfter(self.display.set_conn, text)
 
     def setup_accelerators(self):
-        ids = {k: wx.NewIdRef() for k in ("start", "stop", "test", "skip", "show")}
+        names = ("start", "stop", "skip", "settings", "bigger", "smaller")
+        ids = {k: wx.NewIdRef() for k in names}
         self.Bind(wx.EVT_MENU, self.on_start, id=ids["start"])
         self.Bind(wx.EVT_MENU, self.on_stop, id=ids["stop"])
-        self.Bind(wx.EVT_MENU, self.on_test_voice, id=ids["test"])
         self.Bind(wx.EVT_MENU, self.on_skip, id=ids["skip"])
-        self.Bind(wx.EVT_MENU, self.on_show_display, id=ids["show"])
+        self.Bind(wx.EVT_MENU, self.on_open_settings, id=ids["settings"])
+        self.Bind(wx.EVT_MENU, lambda e: self.on_font_delta(+6), id=ids["bigger"])
+        self.Bind(wx.EVT_MENU, lambda e: self.on_font_delta(-6), id=ids["smaller"])
+        # Windows: Alt+ตัวอักษร ; macOS: ⇧⌘+ตัวอักษร (ACCEL_CTRL บน Mac คือปุ่ม Cmd)
+        act = (wx.ACCEL_CTRL | wx.ACCEL_SHIFT) if IS_MAC else wx.ACCEL_ALT
         self.SetAcceleratorTable(wx.AcceleratorTable([
-            (wx.ACCEL_ALT, ord("S"), ids["start"]),
-            (wx.ACCEL_ALT, ord("X"), ids["stop"]),
-            (wx.ACCEL_ALT, ord("T"), ids["test"]),
-            (wx.ACCEL_ALT, ord("K"), ids["skip"]),
-            (wx.ACCEL_ALT, ord("W"), ids["show"]),
+            (act, ord("S"), ids["start"]),
+            (act, ord("X"), ids["stop"]),
+            (act, ord("K"), ids["skip"]),
+            (act, ord("G"), ids["settings"]),
+            (wx.ACCEL_CTRL, ord("="), ids["bigger"]),
+            (wx.ACCEL_CTRL, wx.WXK_NUMPAD_ADD, ids["bigger"]),
+            (wx.ACCEL_CTRL, ord("-"), ids["smaller"]),
+            (wx.ACCEL_CTRL, wx.WXK_NUMPAD_SUBTRACT, ids["smaller"]),
         ]))
 
     # ------------------------------------------------------------------
@@ -762,7 +960,7 @@ class YouTubeTTSFrame(wx.Frame):
             "voice": voice,
             "random": random_on,
             "fallback": self.options_list.IsChecked(OPT_FALLBACK),
-            "alerts": self.options_list.IsChecked(OPT_ALERTS),
+            "alerts": self.alerts_chk.GetValue(),
             "device": (
                 self.device_choice.GetStringSelection()
                 if self.device_choice.GetSelection() > 0
@@ -810,6 +1008,8 @@ class YouTubeTTSFrame(wx.Frame):
             voices = self.sapi_voices
         elif engine == "gtts":
             voices = GTTS_VOICES
+        elif engine == "say":
+            voices = self.say_voices
         else:
             voices = self.edge_voices
         self.voice_choice.Set(list(voices))
@@ -884,6 +1084,15 @@ class YouTubeTTSFrame(wx.Frame):
             except Exception as e:
                 self.log(f"โหลดรายชื่อเสียง SAPI5 ไม่สำเร็จ: {e}")
 
+        # macOS: เสียงของคำสั่ง say (ออฟไลน์)
+        if SAY_AVAILABLE:
+            voices = list_say_voices()
+            self.say_voices = [name for name, _ in voices]
+            self.say_thai = [name for name, loc in voices if loc.lower().startswith("th")]
+            self.log(
+                f"พบเสียง say บน macOS {len(voices)} เสียง (เสียงไทย {len(self.say_thai)} เสียง)"
+            )
+
         # Edge TTS (ต้องใช้อินเทอร์เน็ต)
         try:
             loop = asyncio.new_event_loop()
@@ -915,10 +1124,7 @@ class YouTubeTTSFrame(wx.Frame):
     # ------------------------------------------------------------------
     # ปุ่มต่าง ๆ
     # ------------------------------------------------------------------
-    def on_show_display(self, event=None):
-        self.display.Show()
-        self.display.Iconize(False)
-        self.display.Raise()
+
 
     def on_skip(self, event=None):
         self.skip_event.set()
@@ -953,6 +1159,7 @@ class YouTubeTTSFrame(wx.Frame):
         self.stop_btn.SetFocus()
 
         self.log(f"กำลังเชื่อมต่อกับแชทของ Video ID: {video_id} ...")
+        self.display.set_conn("กำลังเชื่อมต่อแชท...")
         threading.Thread(target=self.chat_listener_thread, args=(video_id,), daemon=True).start()
 
     def on_stop(self, event=None):
@@ -967,7 +1174,10 @@ class YouTubeTTSFrame(wx.Frame):
         except Exception:
             pass
 
+        note = self._stop_note or "หยุดแล้ว"
+        self._stop_note = None
         wx.CallAfter(self._reset_ui_stopped)
+        self.set_conn(note)
         self.log("หยุดการทำงานแล้ว")
 
     def _reset_ui_stopped(self):
@@ -1015,6 +1225,7 @@ class YouTubeTTSFrame(wx.Frame):
                     self.log("เชื่อมต่อแชทใหม่สำเร็จ")
                 else:
                     self.log("เชื่อมต่อแชทสำเร็จ! กำลังรอรับข้อความ...")
+                self.set_conn("เชื่อมต่อแชทแล้ว")
                 attempt = 0
 
                 while self.is_running and chat.is_alive():
@@ -1035,10 +1246,12 @@ class YouTubeTTSFrame(wx.Frame):
                     break
                 chat.raise_for_status()
                 self.log("การเชื่อมต่อแชทถูกตัด")
+                self._stop_note = "การเชื่อมต่อแชทถูกตัด"
                 break
 
             except fatal as e:
                 self.log(f"ไลฟ์สดจบลงแล้ว ยังไม่เริ่ม หรือรหัสวิดีโอไม่ถูกต้อง ({type(e).__name__})")
+                self._stop_note = "ไลฟ์จบแล้ว ยังไม่เริ่ม หรือรหัสวิดีโอไม่ถูกต้อง"
                 break
             except Exception as e:
                 if not self.is_running:
@@ -1046,8 +1259,10 @@ class YouTubeTTSFrame(wx.Frame):
                 attempt += 1
                 if attempt > len(RECONNECT_DELAYS):
                     self.log(f"เชื่อมต่อแชทไม่สำเร็จหลังลองหลายครั้ง: {type(e).__name__}: {e}")
+                    self._stop_note = "เชื่อมต่อแชทไม่สำเร็จ"
                     break
                 delay = RECONNECT_DELAYS[attempt - 1]
+                self.set_conn(f"แชทหลุด กำลังลองเชื่อมต่อใหม่ ({attempt}/{len(RECONNECT_DELAYS)})")
                 self.log(
                     f"การเชื่อมต่อแชทหลุด ({type(e).__name__}) "
                     f"จะลองใหม่ใน {delay} วินาที (ครั้งที่ {attempt}/{len(RECONNECT_DELAYS)})"
@@ -1233,6 +1448,14 @@ class YouTubeTTSFrame(wx.Frame):
             return cfg["voice"]
         return ""  # ใช้เสียงเริ่มต้นของ Windows
 
+    def _pick_say_voice(self, cfg, primary):
+        voices = self.say_voices
+        if primary and cfg["random"] and voices:
+            return random.choice(self.say_thai or voices)
+        if cfg["engine"] == "say" and cfg["voice"] in voices:
+            return cfg["voice"]
+        return ""  # ใช้เสียงเริ่มต้นของ macOS
+
     def prepare(self, item):
         """สร้างเสียงของข้อความ คืน dict ที่ play_worker เล่นต่อได้ (หรือ kind='none' ถ้าไม่มีเสียง)"""
         cfg = self.cfg
@@ -1247,7 +1470,7 @@ class YouTubeTTSFrame(wx.Frame):
         primary = cfg["engine"]
         order = [primary]
         if cfg["fallback"]:
-            order += [e for e in ("edge", "gtts", "sapi") if e != primary]
+            order += [e for e in ("edge", "gtts", "sapi", "say") if e != primary]
 
         for engine in order:
             if not (self.is_running or is_test):
@@ -1267,8 +1490,13 @@ class YouTubeTTSFrame(wx.Frame):
                 voice = self._pick_sapi_voice(cfg, is_primary)
                 base.update(kind="sapi", voice=voice, label=f"SAPI5 ({voice or 'ค่าเริ่มต้น'})")
                 return base
+            elif engine == "say" and SAY_AVAILABLE:
+                voice = self._pick_say_voice(cfg, is_primary)
+                base.update(kind="say", voice=voice, label=f"say ({voice or 'ค่าเริ่มต้น'})")
+                return base
 
         self.log("ไม่สามารถสร้างเสียงได้จากทุก Engine")
+        wx.CallAfter(self.display.set_warning, "⚠ สร้างเสียงไม่ได้ (ดูแท็บวินิจฉัยในตั้งค่า)")
         return base
 
     def synth_worker(self):
@@ -1287,6 +1515,8 @@ class YouTubeTTSFrame(wx.Frame):
                 continue
             if prep is None:
                 continue
+            if prep["kind"] != "none":
+                wx.CallAfter(self.display.set_warning, "")
             # ส่งต่อให้ตัวเล่น (คิวมีที่ว่าง 1 ช่อง จึงเตรียมไว้ล่วงหน้าได้ 1 ข้อความ)
             while True:
                 try:
@@ -1392,6 +1622,33 @@ class YouTubeTTSFrame(wx.Frame):
         except Exception as e:
             self.log(f"SAPI5 ขัดข้อง: {e}")
 
+    def _play_say(self, prep, is_test):
+        """เล่นด้วยคำสั่ง say ของ macOS (ปรับความเร็วได้ ส่วนความดังและอุปกรณ์ใช้ตามระบบ)"""
+        if not self._say_noted:
+            self._say_noted = True
+            self.log("หมายเหตุ: เสียง say ใช้ความดังและอุปกรณ์เสียงออกตามที่ตั้งไว้ในระบบ macOS")
+        cmd = ["say"]
+        if prep.get("voice"):
+            cmd += ["-v", prep["voice"]]
+        wpm = max(60, int(round(175 * prep["cfg"]["speed"] / 100)))
+        cmd += ["-r", str(wpm), "--", prep["item"]["speech"]]
+        try:
+            proc = subprocess.Popen(cmd)
+        except Exception as e:
+            self.log(f"เรียกคำสั่ง say ไม่สำเร็จ: {e}")
+            return
+        try:
+            while proc.poll() is None:
+                if not self._should_continue(is_test):
+                    proc.terminate()
+                    break
+                time.sleep(0.05)
+        finally:
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
     def play(self, prep):
         item = prep["item"]
         is_test = item["is_test"]
@@ -1413,20 +1670,23 @@ class YouTubeTTSFrame(wx.Frame):
                 if is_test:
                     self.log(f"กำลังเล่นเสียงทดสอบผ่าน: {prep['label']}")
                 self._play_sapi(prep, is_test)
+            elif prep["kind"] == "say":
+                if is_test:
+                    self.log(f"กำลังเล่นเสียงทดสอบผ่าน: {prep['label']}")
+                self._play_say(prep, is_test)
         finally:
             self._discard_prepared(prep)
             wx.CallAfter(self.display.set_finished)
 
     def notify_attention(self, item):
-        """กะพริบแถบงานเมื่อมี Super Chat / สมาชิกใหม่ ระหว่างที่หน้าต่างถูกย่อไว้"""
-        if not item["alert"]:
+        """กะพริบแถบงานเมื่อมี Super Chat / สมาชิกใหม่ ระหว่างที่หน้าต่างไม่ได้อยู่ด้านหน้า"""
+        if not item["alert"] or not self.flash_chk.GetValue():
             return
-        for win in (self.display, self):
-            try:
-                if win.IsShown() and (win.IsIconized() or not win.IsActive()):
-                    win.RequestUserAttention()
-            except Exception:
-                pass
+        try:
+            if self.IsIconized() or not self.IsActive():
+                self.RequestUserAttention()
+        except Exception:
+            pass
 
     def play_worker(self):
         if SAPI_AVAILABLE:
@@ -1455,16 +1715,19 @@ class YouTubeTTSFrame(wx.Frame):
 
     def on_close(self, event):
         self.is_running = False
+        self._closing = True
         self.save_settings()
+        try:
+            self.display.timer.Stop()
+        except Exception:
+            pass
         try:
             pygame.mixer.music.stop()
             pygame.mixer.quit()
         except Exception:
             pass
         try:
-            self.display.closing_for_real = True
-            self.display.Close()
-            self.display.Destroy()
+            self.settings_dlg.Destroy()
         except Exception:
             pass
         self.Destroy()

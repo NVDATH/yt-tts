@@ -1,17 +1,56 @@
-name: Build Windows Executable
+name: Build & Release
+
+# - push เข้า main/master : build ทั้ง 3 แพลตฟอร์ม เก็บไฟล์ไว้ใน Artifacts 7 วัน (ไม่สร้าง release)
+# - push tag รูปแบบ v*   : build แล้วสร้าง GitHub Release พร้อมแนบไฟล์ให้ดาวน์โหลด
+#   ตัวอย่าง:  git tag v0.1.0 && git push origin v0.1.0
+#   (เลขหลัง v ต้องตรงกับ APP_VERSION ใน yt_tts.py และมีหัวข้อ "## [เลขเวอร์ชัน]" ใน CHANGELOG.md)
+# - รันเองได้จากแท็บ Actions (workflow_dispatch)
 
 on:
   push:
     branches: [ "main", "master" ]
+    tags: [ "v*" ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: windows-latest
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            asset: yt_tts-windows-x64.exe
+          - name: macos-intel
+            os: macos-15-intel          # Intel (x86_64) — GitHub จะเลิกให้บริการ runner Intel ราวฤดูใบไม้ร่วงปี 2027
+            asset: yt_tts-macos-intel.zip
+          - name: macos-apple-silicon
+            os: macos-latest            # Apple Silicon (arm64)
+            asset: yt_tts-macos-apple-silicon.zip
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check tag matches APP_VERSION and CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VERSION=$(grep -oE '^APP_VERSION = "[^"]+"' yt_tts.py | cut -d'"' -f2)
+          echo "tag=${GITHUB_REF_NAME} APP_VERSION=${VERSION}"
+          if [ "v${VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} ไม่ตรงกับ APP_VERSION (${VERSION}) ใน yt_tts.py"
+            exit 1
+          fi
+          if ! grep -qE "^## \[${VERSION}\]" CHANGELOG.md; then
+            echo "::error::ไม่พบหัวข้อ '## [${VERSION}]' ใน CHANGELOG.md"
+            exit 1
+          fi
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -29,10 +68,10 @@ jobs:
         run: python -m py_compile yt_tts.py
 
       - name: Verify installed versions
-        run: |
-          python -c "from importlib.metadata import version; print('edge-tts', version('edge-tts')); print('pywin32', version('pywin32'))"
+        run: python -c "from importlib.metadata import version; print('edge-tts', version('edge-tts')); print('pygame', version('pygame')); print('wxPython', version('wxPython'))"
 
       - name: Edge TTS smoke test (diagnostic only)
+        if: matrix.name == 'windows-x64'
         continue-on-error: true
         shell: python
         run: |
@@ -51,13 +90,15 @@ jobs:
 
           async def main():
               print("edge-tts version:", edge_tts.__version__)
-              await check("th-TH-PremwadeeNeural", "สวัสดีครับ ทดสอบระบบ")
               await check("th-TH-NiwatNeural", "สวัสดีครับ ทดสอบระบบ")
+              await check("th-TH-PremwadeeNeural", "สวัสดีครับ ทดสอบระบบ")
               await check("en-US-AriaNeural", "Hello world")
 
           asyncio.run(main())
 
-      - name: Build .exe with PyInstaller
+      # ---------------------------------------------------------------- Windows
+      - name: Build .exe (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $pyArgs = @(
@@ -74,10 +115,83 @@ jobs:
             Write-Host 'sounds folder not found - building without alert sounds'
           }
           pyinstaller @pyArgs yt_tts.py
+          Move-Item dist/yt_tts.exe "dist/${{ matrix.asset }}"
 
-      - name: Upload yt_tts.exe artifact
+      # ---------------------------------------------------------------- macOS
+      - name: Build .app (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ARGS=(--noconfirm --windowed --name yt_tts
+                --collect-all certifi
+                --hidden-import pygame._sdl2.audio)
+          if [ -d sounds ]; then
+            ARGS+=(--add-data "sounds:sounds")
+          else
+            echo "sounds folder not found - building without alert sounds"
+          fi
+          pyinstaller "${ARGS[@]}" yt_tts.py
+          echo "--- architecture of the built binary:"
+          lipo -archs dist/yt_tts.app/Contents/MacOS/yt_tts || file dist/yt_tts.app/Contents/MacOS/yt_tts
+          # เซ็นแบบ ad-hoc (ไม่มี Apple Developer ID) เพื่อให้รันบน Apple Silicon ได้
+          codesign --force --deep --sign - dist/yt_tts.app
+          # ใช้ ditto เพื่อให้โครงสร้างของ .app ไม่เสียตอนบีบอัด
+          ditto -c -k --keepParent dist/yt_tts.app "dist/${{ matrix.asset }}"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: yt_tts-windows-exe
-          path: dist/yt_tts.exe
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
           retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release notes from CHANGELOG
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "ดูรายละเอียดการเปลี่ยนแปลงใน CHANGELOG.md" > RELEASE_NOTES.md
+          fi
+          cat >> RELEASE_NOTES.md <<'NOTES'
+
+          ---
+          ### ดาวน์โหลดไฟล์ไหนดี
+          | เครื่องของคุณ | ไฟล์ |
+          |---|---|
+          | Windows 10/11 (64 บิต) | `yt_tts-windows-x64.exe` |
+          | Mac ชิป Apple (M1/M2/M3/M4) | `yt_tts-macos-apple-silicon.zip` |
+          | Mac ชิป Intel | `yt_tts-macos-intel.zip` |
+
+          โปรแกรมยังไม่ได้เซ็นชื่อกับ Microsoft/Apple จึงอาจมีคำเตือนตอนเปิดครั้งแรก ดูวิธีเปิดใน README
+          NOTES
+          cat RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: YouTube Live TTS Reader ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: release-assets/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
