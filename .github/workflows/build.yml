@@ -1,14 +1,15 @@
 name: Build & Release
 
-# - push เข้า main/master : build ทั้ง 3 แพลตฟอร์ม เก็บไฟล์ไว้ใน Artifacts 7 วัน (ไม่สร้าง release)
-# - push tag รูปแบบ v*   : build แล้วสร้าง GitHub Release พร้อมแนบไฟล์ให้ดาวน์โหลด
+# - push tag รูปแบบ v*  : build ครบทั้ง 3 แพลตฟอร์ม (Windows, macOS Intel, macOS Apple Silicon)
+#                         แล้วสร้าง GitHub Release พร้อมแนบไฟล์ให้ดาวน์โหลด
 #   ตัวอย่าง:  git tag v0.1.0 && git push origin v0.1.0
 #   (เลขหลัง v ต้องตรงกับ APP_VERSION ใน yt_tts.py และมีหัวข้อ "## [เลขเวอร์ชัน]" ใน CHANGELOG.md)
-# - รันเองได้จากแท็บ Actions (workflow_dispatch)
+# - รันเองจากแท็บ Actions (workflow_dispatch) : build เฉพาะ Windows ไว้ทดสอบ เก็บไฟล์ใน Artifacts 7 วัน
+#   ไม่สร้าง release
+# - push เข้า branch ธรรมดา ไม่ทำอะไร
 
 on:
   push:
-    branches: [ "main", "master" ]
     tags: [ "v*" ]
   workflow_dispatch:
 
@@ -16,29 +17,43 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Choose platforms
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          WINDOWS='{"name":"windows-x64","os":"windows-latest","asset":"yt_tts-windows-x64.exe"}'
+          # Intel (x86_64): GitHub จะเลิกให้บริการ runner Intel ราวฤดูใบไม้ร่วงปี 2027
+          MAC_INTEL='{"name":"macos-intel","os":"macos-15-intel","asset":"yt_tts-macos-intel.zip"}'
+          # Apple Silicon (arm64)
+          MAC_ARM='{"name":"macos-apple-silicon","os":"macos-latest","asset":"yt_tts-macos-apple-silicon.zip"}'
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "include=[${WINDOWS}]" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=[${WINDOWS},${MAC_INTEL},${MAC_ARM}]" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.name }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: windows-x64
-            os: windows-latest
-            asset: yt_tts-windows-x64.exe
-          - name: macos-intel
-            os: macos-15-intel          # Intel (x86_64) — GitHub จะเลิกให้บริการ runner Intel ราวฤดูใบไม้ร่วงปี 2027
-            asset: yt_tts-macos-intel.zip
-          - name: macos-apple-silicon
-            os: macos-latest            # Apple Silicon (arm64)
-            asset: yt_tts-macos-apple-silicon.zip
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Check tag matches APP_VERSION and CHANGELOG
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'  # push ทำงานเฉพาะ tag v* เท่านั้น
         shell: bash
         run: |
           VERSION=$(grep -oE '^APP_VERSION = "[^"]+"' yt_tts.py | cut -d'"' -f2)
@@ -149,7 +164,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -290,6 +290,53 @@ def make_item(kind, author, message, tag, speech, is_test=False):
 
 
 # ------------------------------------------------------------------------------
+# แม่แบบข้อความที่จะอ่าน (Speak template)
+# ------------------------------------------------------------------------------
+# ตัวแปรที่ใช้ได้ในแม่แบบ: {author} ชื่อผู้ส่ง · {message} ข้อความ · {amount} ยอดเงิน · {role} สถานะผู้ส่ง
+TEMPLATE_KINDS = [
+    ("normal", "ข้อความแชทปกติ"),
+    ("superchat", "Super Chat"),
+    ("supersticker", "Super Sticker"),
+    ("membership", "สมาชิกใหม่"),
+]
+TEMPLATE_DEFAULTS = {
+    "normal": "{author} พูดว่า {message}",
+    "superchat": "ขอบคุณคุณ {author} สำหรับซุปเปอร์แชท {amount} ครับ {message}",
+    "supersticker": "ขอบคุณคุณ {author} สำหรับซุปเปอร์สติกเกอร์ {amount} ครับ",
+    "membership": "ยินดีต้อนรับคุณ {author} สู่การเป็นสมาชิกใหม่ครับ {message}",
+}
+# ข้อมูลตัวอย่างสำหรับช่อง preview และปุ่มทดสอบอ่าน
+SAMPLE_AUTHOR = "สมชาย ใจดี"
+SAMPLE_ROLE = "สมาชิก"
+TEMPLATE_SAMPLES = {
+    "normal": {"message": "สวัสดีครับ ขอให้ไลฟ์สนุกนะ", "amount": "", "tag": ""},
+    "superchat": {"message": "ขอให้ไลฟ์สนุกนะครับ", "amount": "฿50", "tag": "Super Chat ฿50"},
+    "supersticker": {"message": "", "amount": "฿50", "tag": "Super Sticker ฿50"},
+    "membership": {"message": "", "amount": "", "tag": "สมาชิกใหม่"},
+}
+TEMPLATE_EMPTY_NOTE = "(ว่าง: ข้อความประเภทนี้จะแสดงบนหน้าจอเท่านั้น ไม่อ่านออกเสียง)"
+
+
+def render_template(template, values):
+    """แทนที่ {ชื่อตัวแปร} ในแม่แบบ แล้วทำความสะอาดข้อความสำหรับ TTS
+    ใช้ regex แทน str.format เพื่อไม่ให้พังเมื่อมีวงเล็บปีกกาแปลก ๆ ตัวแปรที่ไม่รู้จักจะคงไว้ตามเดิม (จะเห็นในช่อง preview)"""
+    def sub(m):
+        return str(values.get(m.group(1), m.group(0)))
+
+    return clean_text_for_tts(re.sub(r"\{(\w+)\}", sub, template or ""))
+
+
+def sample_values(kind):
+    sample = TEMPLATE_SAMPLES[kind]
+    return {
+        "author": SAMPLE_AUTHOR,
+        "message": sample["message"],
+        "amount": sample["amount"],
+        "role": SAMPLE_ROLE,
+    }
+
+
+# ------------------------------------------------------------------------------
 # แผงแสดงข้อความตัวใหญ่ (อยู่ในหน้าหลัก)
 # ------------------------------------------------------------------------------
 class DisplayPanel(wx.Panel):
@@ -444,6 +491,8 @@ class YouTubeTTSFrame(wx.Frame):
         self._stop_note = None
         self._sapi_dev_warned = False
         self.edge_loop = None
+        self.templates = dict(TEMPLATE_DEFAULTS)  # แม่แบบที่ผู้ใช้ปรับได้ (ต่อประเภทข้อความ)
+        self._tpl_updating = False
 
         self.settings = self.load_settings()
 
@@ -462,6 +511,7 @@ class YouTubeTTSFrame(wx.Frame):
 
         self.apply_settings(self.settings)
         self._loading = False
+        self.load_template_into_ui()
         self.populate_voices()
         self.refresh_cfg()
         self.check_edge_tts_version()
@@ -535,6 +585,7 @@ class YouTubeTTSFrame(wx.Frame):
                     if self.device_choice.GetSelection() > 0
                     else ""
                 ),
+                "templates": self.templates,
                 "display": display,
             }
             tmp = path + ".tmp"
@@ -594,6 +645,12 @@ class YouTubeTTSFrame(wx.Frame):
             dev = st.get("device")
             if dev and dev in self.output_devices:
                 self.device_choice.SetStringSelection(dev)
+
+            tpls = st.get("templates")
+            if isinstance(tpls, dict):
+                for key in TEMPLATE_DEFAULTS:
+                    if isinstance(tpls.get(key), str):
+                        self.templates[key] = tpls[key]
 
             disp = st.get("display")
             if isinstance(disp, dict):
@@ -768,6 +825,53 @@ class YouTubeTTSFrame(wx.Frame):
         self.types_list.Bind(wx.EVT_CHECKLISTBOX, self.refresh_cfg)
         add_row(grid, wx.StaticText(page, label="เลือกหมวดที่จะอ่าน (&C):"), self.types_list, top=True)
 
+        # ---- แท็บ: รูปแบบการอ่าน (Speak template) ----
+        page, grid, box = new_page("รูปแบบการอ่าน")
+        self.tpl_kind_choice = wx.Choice(
+            page, choices=[label for _, label in TEMPLATE_KINDS], name="ประเภทข้อความที่จะตั้งรูปแบบ"
+        )
+        self.tpl_kind_choice.SetSelection(0)
+        self.tpl_kind_choice.Bind(wx.EVT_CHOICE, self.on_tpl_kind_changed)
+        add_row(grid, wx.StaticText(page, label="ประเภทข้อความที่จะตั้งรูปแบบ (&M):"), self.tpl_kind_choice)
+
+        self.tpl_text = wx.TextCtrl(page, name="รูปแบบการอ่าน")
+        self.tpl_text.Bind(wx.EVT_TEXT, self.on_tpl_text_changed)
+        add_row(grid, wx.StaticText(page, label="รูปแบบการอ่าน (&B):"), self.tpl_text)
+
+        box.Add(
+            wx.StaticText(
+                page,
+                label=(
+                    "ตัวแปรที่ใช้ได้: {author} ชื่อผู้ส่ง · {message} ข้อความ · "
+                    "{amount} ยอดเงิน (Super Chat/Sticker) · {role} สถานะผู้ส่ง (เจ้าของช่อง/มอดเดอเรเตอร์/สมาชิก)\n"
+                    "เว้นว่างไว้ = แสดงบนหน้าจออย่างเดียว ไม่อ่านออกเสียง"
+                ),
+            ),
+            0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12,
+        )
+
+        box.Add(
+            wx.StaticText(page, label="ตัวอย่างข้อความที่จะอ่าน (&P):"),
+            0, wx.LEFT | wx.RIGHT, 12,
+        )
+        # Multiline on purpose: Tab skips a read-only single-line edit. No wrapping, so the text stays one line that scrolls.
+        self.tpl_preview = wx.TextCtrl(
+            page,
+            style=wx.TE_READONLY | wx.TE_MULTILINE | wx.TE_DONTWRAP,
+            size=(-1, 54),
+            name="ตัวอย่างข้อความที่จะอ่าน",
+        )
+        box.Add(self.tpl_preview, 0, wx.EXPAND | wx.ALL, 12)
+
+        tpl_btns = wx.BoxSizer(wx.HORIZONTAL)
+        self.tpl_test_btn = wx.Button(page, label="ทดสอบอ่านรูปแบบนี้ (&S)")
+        self.tpl_reset_btn = wx.Button(page, label="คืนค่าเริ่มต้นของประเภทนี้ (&G)")
+        self.tpl_test_btn.Bind(wx.EVT_BUTTON, self.on_tpl_test)
+        self.tpl_reset_btn.Bind(wx.EVT_BUTTON, self.on_tpl_reset)
+        tpl_btns.Add(self.tpl_test_btn, 0, wx.RIGHT, 8)
+        tpl_btns.Add(self.tpl_reset_btn, 0)
+        box.Add(tpl_btns, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
         # ---- แท็บ 4: การแสดงผล ----
         page, grid, _ = new_page("การแสดงผล")
         self.font_slider = wx.Slider(
@@ -905,6 +1009,56 @@ class YouTubeTTSFrame(wx.Frame):
         item = make_item(key, "ผู้ทดสอบ", "ข้อความตัวอย่างสำหรับทดสอบ", tag, speech, is_test=True)
         self.speech_queue.put(item)
 
+    # ------------------------------------------------------------------
+    # แม่แบบข้อความที่จะอ่าน
+    # ------------------------------------------------------------------
+    def current_template_kind(self):
+        idx = self.tpl_kind_choice.GetSelection()
+        if 0 <= idx < len(TEMPLATE_KINDS):
+            return TEMPLATE_KINDS[idx][0]
+        return "normal"
+
+    def load_template_into_ui(self):
+        kind = self.current_template_kind()
+        self._tpl_updating = True
+        try:
+            self.tpl_text.SetValue(self.templates.get(kind, TEMPLATE_DEFAULTS[kind]))
+        finally:
+            self._tpl_updating = False
+        self.update_template_preview()
+
+    def template_preview_text(self):
+        kind = self.current_template_kind()
+        return render_template(self.tpl_text.GetValue(), sample_values(kind))
+
+    def update_template_preview(self):
+        self.tpl_preview.SetValue(self.template_preview_text() or TEMPLATE_EMPTY_NOTE)
+
+    def on_tpl_kind_changed(self, event):
+        self.load_template_into_ui()
+
+    def on_tpl_text_changed(self, event):
+        if self._tpl_updating:
+            return
+        self.templates[self.current_template_kind()] = self.tpl_text.GetValue()
+        self.update_template_preview()
+        self.refresh_cfg()
+
+    def on_tpl_reset(self, event):
+        kind = self.current_template_kind()
+        self.templates[kind] = TEMPLATE_DEFAULTS[kind]
+        self.load_template_into_ui()
+        self.refresh_cfg()
+        self.tpl_text.SetFocus()
+
+    def on_tpl_test(self, event):
+        kind = self.current_template_kind()
+        speech = self.template_preview_text()
+        sample = TEMPLATE_SAMPLES[kind]
+        self.log(f"กำลังทดสอบอ่านรูปแบบ ({kind}): {speech or TEMPLATE_EMPTY_NOTE}")
+        item = make_item(kind, SAMPLE_AUTHOR, sample["message"], sample["tag"], speech, is_test=True)
+        self.speech_queue.put(item)
+
     def set_conn(self, text):
         wx.CallAfter(self.display.set_conn, text)
 
@@ -968,6 +1122,7 @@ class YouTubeTTSFrame(wx.Frame):
             ),
             "speed": self.speed_slider.GetValue(),
             "volume": self.volume_slider.GetValue(),
+            "templates": dict(self.templates),
             "types": {
                 key: self.types_list.IsChecked(i)
                 for i, (key, _, _) in enumerate(CONTENT_TYPES)
@@ -1279,7 +1434,9 @@ class YouTubeTTSFrame(wx.Frame):
             self.on_stop()
 
     def handle_chat_item(self, c):
-        types = self.cfg.get("types", {})
+        cfg = self.cfg
+        types = cfg.get("types", {})
+        templates = cfg.get("templates", TEMPLATE_DEFAULTS)
         msg_type = c.type
         author_raw = str(c.author.name or "")
         msg_raw = str(c.message or "")
@@ -1297,31 +1454,33 @@ class YouTubeTTSFrame(wx.Frame):
 
         kind = None
         tag = ""
-        speech = None
-
         if msg_type == "textMessage" and types.get("normal"):
             if msg:
-                kind, tag = "normal", ""
-                speech = f"{author} พูดว่า {msg}"
+                kind = "normal"
         elif msg_type == "superChat" and types.get("superchat"):
             kind, tag = "superchat", f"Super Chat {amount}".strip()
-            speech = f"ขอบคุณคุณ {author} สำหรับซุปเปอร์แชท {amount} ครับ {msg}"
         elif msg_type == "superSticker" and types.get("sticker"):
             kind, tag = "supersticker", f"Super Sticker {amount}".strip()
-            speech = f"ขอบคุณคุณ {author} สำหรับซุปเปอร์สติกเกอร์ {amount} ครับ"
         elif msg_type == "newSponsor" and types.get("member"):
             kind, tag = "membership", "สมาชิกใหม่"
-            speech = f"ยินดีต้อนรับคุณ {author} สู่การเป็นสมาชิกใหม่ครับ {msg}"
 
-        if not speech:
+        if kind is None:
             return
-        clean_speech = clean_text_for_tts(speech)
-        if not clean_speech:
-            return
+
+        template = templates.get(kind)
+        if not isinstance(template, str):
+            template = TEMPLATE_DEFAULTS[kind]
+        values = {
+            "author": author,
+            "message": msg,
+            "amount": clean_text_for_tts(amount),
+            "role": " ".join(badges),
+        }
+        speech = render_template(template, values)  # ว่าง = แสดงบนหน้าจออย่างเดียว
 
         tag = " · ".join([t for t in [tag] + badges if t])
-        self.log(f"[{msg_type}] {clean_speech}")
-        item = make_item(kind, author_raw, msg_raw, tag, clean_speech)
+        self.log(f"[{msg_type}] {speech or '(แสดงอย่างเดียว ไม่อ่านออกเสียง)'}")
+        item = make_item(kind, author_raw, msg_raw, tag, speech)
         dropped = self.speech_queue.put(item)
         if dropped:
             self.dropped_total += dropped
@@ -1463,6 +1622,8 @@ class YouTubeTTSFrame(wx.Frame):
         is_test = item["is_test"]
         base = {"item": item, "kind": "none", "path": None, "label": "", "cfg": cfg}
 
+        if not text:  # แม่แบบว่าง: แสดงอย่างเดียว (เสียงเตือนยังเล่นตามปกติ)
+            return base
         if not re.search(r"\w", text):
             self.log("ข้ามข้อความที่ไม่มีตัวอักษรให้อ่าน")
             return base
