@@ -46,7 +46,7 @@ except Exception:  # pragma: no cover
 IS_MAC = sys.platform == "darwin"
 SAY_AVAILABLE = IS_MAC and shutil.which("say") is not None
 
-APP_VERSION = "0.1.0"  # ต้องตรงกับชื่อ tag ตอน release (v0.1.0) และ CHANGELOG.md
+APP_VERSION = "0.2.0"
 
 # บังคับใช้ SSL Certificate ของ certifi เพื่อป้องกันปัญหา HTTPS/WSS บน Windows Standalone
 os.environ["SSL_CERT_FILE"] = certifi.where()
