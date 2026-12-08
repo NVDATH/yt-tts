@@ -46,7 +46,7 @@ except Exception:  # pragma: no cover
 IS_MAC = sys.platform == "darwin"
 SAY_AVAILABLE = IS_MAC and shutil.which("say") is not None
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 
 # บังคับใช้ SSL Certificate ของ certifi เพื่อป้องกันปัญหา HTTPS/WSS บน Windows Standalone
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -276,6 +276,25 @@ def clean_text_for_tts(text):
     return cleaned
 
 
+# อีโมจิ/สัญลักษณ์ที่ TTS อ่านไม่ได้หรืออ่านแปลก ๆ (ไม่แตะอักษรไทย ตัวเลข หรือสกุลเงิน)
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u25A0-\u25FF\u2600-\u27BF"
+    "\u2900-\u297F\u2B00-\u2BFF\u00A9\u00AE\u2122\u203C\u2049\u3030\u303D\u3297\u3299"
+    "\uFE0F\u200D\u20E3]"
+)
+# รหัสอีโมจิกำหนดเองของ YouTube เช่น :face-blue-smiling: (ต้องขึ้นต้นด้วยตัวอักษร จึงไม่ชนกับเวลา 10:30:45)
+SHORTCODE_RE = re.compile(r":[^\W\d][\w\-]{0,40}:")
+
+
+def speakable_text(text):
+    """ข้อความที่ 'อ่านออกเสียงได้จริง' : ตัดอีโมจิ รหัสอีโมจิ และสัญลักษณ์ออก
+    ถ้าไม่เหลือตัวอักษรหรือตัวเลขเลย (เช่น มีแต่อีโมจิ) จะคืนค่าว่าง"""
+    t = SHORTCODE_RE.sub(" ", str(text or ""))
+    t = EMOJI_RE.sub(" ", t)
+    t = clean_text_for_tts(t)
+    return t if re.search(r"\w", t) else ""
+
+
 def make_item(kind, author, message, tag, speech, is_test=False):
     return {
         "kind": kind,  # normal / superchat / supersticker / membership / test
@@ -317,20 +336,42 @@ TEMPLATE_SAMPLES = {
 TEMPLATE_EMPTY_NOTE = "(ว่าง: ข้อความประเภทนี้จะแสดงบนหน้าจอเท่านั้น ไม่อ่านออกเสียง)"
 
 
+_VAR_RE = re.compile(r"\{(\w+)\}")
+_TOKEN_RE = re.compile(r"\[([^\[\]]*)\]|\{(\w+)\}")
+
+
 def render_template(template, values):
     """แทนที่ {ชื่อตัวแปร} ในแม่แบบ แล้วทำความสะอาดข้อความสำหรับ TTS
-    ใช้ regex แทน str.format เพื่อไม่ให้พังเมื่อมีวงเล็บปีกกาแปลก ๆ ตัวแปรที่ไม่รู้จักจะคงไว้ตามเดิม (จะเห็นในช่อง preview)"""
-    def sub(m):
-        return str(values.get(m.group(1), m.group(0)))
 
-    return clean_text_for_tts(re.sub(r"\{(\w+)\}", sub, template or ""))
+    - กลุ่มทางเลือก [ ... ] : อ่านเฉพาะเมื่อตัวแปรทุกตัวในกลุ่มนั้นมีค่า
+      เช่น "{author} [พูดว่า {message}]" ถ้าไม่มีข้อความ จะเหลือแค่ชื่อ ไม่อ่านคำว่า "พูดว่า" ค้างไว้
+    - ใช้ regex สแกนครั้งเดียว (ไม่ใช้ str.format) ค่าที่แทนเข้าไปจะไม่ถูกตีความซ้ำ
+      ข้อความของผู้ชมที่มี {author} หรือ [ ] จึงไม่มีผลกับแม่แบบ
+    - ตัวแปรที่ไม่รู้จักจะคงไว้ตามเดิม (จะเห็นในช่อง preview)"""
+
+    def var(name, whole):
+        return str(values.get(name, whole))
+
+    def fill(text):
+        return _VAR_RE.sub(lambda m: var(m.group(1), m.group(0)), text)
+
+    def repl(m):
+        if m.group(2) is not None:
+            return var(m.group(2), m.group(0))
+        inner = m.group(1)
+        known = [n for n in _VAR_RE.findall(inner) if n in values]
+        if any(not str(values[n]).strip() for n in known):
+            return ""
+        return fill(inner)
+
+    return clean_text_for_tts(_TOKEN_RE.sub(repl, template or ""))
 
 
-def sample_values(kind):
+def sample_values(kind, with_message=True):
     sample = TEMPLATE_SAMPLES[kind]
     return {
         "author": SAMPLE_AUTHOR,
-        "message": sample["message"],
+        "message": sample["message"] if with_message else "",
         "amount": sample["amount"],
         "role": SAMPLE_ROLE,
     }
@@ -838,13 +879,21 @@ class YouTubeTTSFrame(wx.Frame):
         self.tpl_text.Bind(wx.EVT_TEXT, self.on_tpl_text_changed)
         add_row(grid, wx.StaticText(page, label="รูปแบบการอ่าน (&B):"), self.tpl_text)
 
+        self.tpl_nomsg_chk = wx.CheckBox(
+            page, label="ดูตัวอย่างและทดสอบกรณีไม่มีข้อความ เช่น มีแต่อีโมจิ (&U)"
+        )
+        self.tpl_nomsg_chk.Bind(wx.EVT_CHECKBOX, lambda e: self.update_template_preview())
+        add_row(grid, wx.StaticText(page, label=""), self.tpl_nomsg_chk)
+
         box.Add(
             wx.StaticText(
                 page,
                 label=(
                     "ตัวแปรที่ใช้ได้: {author} ชื่อผู้ส่ง · {message} ข้อความ · "
                     "{amount} ยอดเงิน (Super Chat/Sticker) · {role} สถานะผู้ส่ง (เจ้าของช่อง/มอดเดอเรเตอร์/สมาชิก)\n"
-                    "เว้นว่างไว้ = แสดงบนหน้าจออย่างเดียว ไม่อ่านออกเสียง"
+                    "เว้นว่างไว้ = แสดงบนหน้าจออย่างเดียว ไม่อ่านออกเสียง\n"
+                    "ส่วนที่ไม่จำเป็นให้ใส่ใน [ ] เช่น {author} [พูดว่า {message}] "
+                    "จะอ่านส่วนในวงเล็บเหลี่ยมเฉพาะเมื่อตัวแปรในนั้นมีค่า"
                 ),
             ),
             0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12,
@@ -1029,7 +1078,10 @@ class YouTubeTTSFrame(wx.Frame):
 
     def template_preview_text(self):
         kind = self.current_template_kind()
-        return render_template(self.tpl_text.GetValue(), sample_values(kind))
+        no_msg = self.tpl_nomsg_chk.GetValue()
+        return render_template(
+            self.tpl_text.GetValue(), sample_values(kind, with_message=not no_msg)
+        )
 
     def update_template_preview(self):
         self.tpl_preview.SetValue(self.template_preview_text() or TEMPLATE_EMPTY_NOTE)
@@ -1055,8 +1107,9 @@ class YouTubeTTSFrame(wx.Frame):
         kind = self.current_template_kind()
         speech = self.template_preview_text()
         sample = TEMPLATE_SAMPLES[kind]
+        shown = "😊😊" if self.tpl_nomsg_chk.GetValue() else sample["message"]
         self.log(f"กำลังทดสอบอ่านรูปแบบ ({kind}): {speech or TEMPLATE_EMPTY_NOTE}")
-        item = make_item(kind, SAMPLE_AUTHOR, sample["message"], sample["tag"], speech, is_test=True)
+        item = make_item(kind, SAMPLE_AUTHOR, shown, sample["tag"], speech, is_test=True)
         self.speech_queue.put(item)
 
     def set_conn(self, text):
@@ -1440,9 +1493,11 @@ class YouTubeTTSFrame(wx.Frame):
         msg_type = c.type
         author_raw = str(c.author.name or "")
         msg_raw = str(c.message or "")
-        author = clean_text_for_tts(author_raw)
-        msg = clean_text_for_tts(msg_raw)
         amount = getattr(c, "amountString", "") or ""
+
+        # ค่าที่ใช้ "อ่านออกเสียง": ตัดอีโมจิ/รหัสอีโมจิ/สัญลักษณ์ออก (หน้าจอยังแสดงข้อความเดิมครบ)
+        author = speakable_text(author_raw) or "ผู้ชม"
+        msg = speakable_text(msg_raw)
 
         badges = []
         if getattr(c.author, "isChatOwner", False):
@@ -1455,7 +1510,7 @@ class YouTubeTTSFrame(wx.Frame):
         kind = None
         tag = ""
         if msg_type == "textMessage" and types.get("normal"):
-            if msg:
+            if msg_raw.strip():
                 kind = "normal"
         elif msg_type == "superChat" and types.get("superchat"):
             kind, tag = "superchat", f"Super Chat {amount}".strip()
@@ -1477,6 +1532,8 @@ class YouTubeTTSFrame(wx.Frame):
             "role": " ".join(badges),
         }
         speech = render_template(template, values)  # ว่าง = แสดงบนหน้าจออย่างเดียว
+        if kind == "normal" and not msg:
+            speech = ""  # แชทปกติที่ไม่มีอะไรให้อ่าน (เช่น อีโมจิล้วน) แสดงอย่างเดียว ไม่อ่านชื่อลอย ๆ
 
         tag = " · ".join([t for t in [tag] + badges if t])
         self.log(f"[{msg_type}] {speech or '(แสดงอย่างเดียว ไม่อ่านออกเสียง)'}")
